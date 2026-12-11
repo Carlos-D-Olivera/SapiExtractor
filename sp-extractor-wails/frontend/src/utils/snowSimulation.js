@@ -5,8 +5,6 @@ export const SNOW_SEASON_MONTH = 11 // December (0-indexed)
 export const SNOW_SEASON_START_DAY = 1
 export const SNOW_SEASON_END_DAY = 24
 
-export const DRIFT_BIN_PX = 12
-export const MAX_DRIFT_HEIGHT = 4.6
 export const MIN_FLAKES = 36
 export const MAX_FLAKES = 110
 export const PX_PER_FLAKE = 19
@@ -82,19 +80,6 @@ export function computeFlakeCount(width) {
   return clamp(Math.round(safeW / PX_PER_FLAKE), MIN_FLAKES, MAX_FLAKES)
 }
 
-/**
- * Organic frosted baseline height along the bottom edge of the header.
- */
-export function baselineDriftAt(x, width) {
-  const safeW = Math.max(1, width)
-  const t = clamp(x / safeW, 0, 1)
-  const wave1 = Math.sin(t * Math.PI * 5 + 0.4) * 0.42
-  const wave2 = Math.sin(t * Math.PI * 11 + 1.9) * 0.24
-  const wave3 = Math.cos(t * Math.PI * 19 + 0.8) * 0.14
-  const edgeLift = Math.pow(Math.abs(t - 0.5) * 2, 3) * 0.65
-  return clamp(1.55 + wave1 + wave2 + wave3 + edgeLift, 0.85, 2.75)
-}
-
 function pickLayer(rng) {
   const r = rng()
   let acc = 0
@@ -128,36 +113,6 @@ function createFlake(width, height, rng, initialSpread = false) {
   }
 }
 
-function createDriftBuffers(width) {
-  const safeW = Math.max(1, width)
-  const bins = Math.max(2, Math.ceil(safeW / DRIFT_BIN_PX) + 1)
-  const drift = new Float32Array(bins)
-  const baseline = new Float32Array(bins)
-  const scratch = new Float32Array(bins)
-  for (let i = 0; i < bins; i++) {
-    const x = (i / (bins - 1)) * safeW
-    const base = baselineDriftAt(x, safeW)
-    baseline[i] = base
-    drift[i] = base
-  }
-  return { bins, drift, baseline, scratch }
-}
-
-function createSparkles(width, rng) {
-  const count = clamp(Math.round(width / 150), 5, 12)
-  const sparkles = []
-  for (let i = 0; i < count; i++) {
-    sparkles.push({
-      xRatio: (i + 0.15 + rng() * 0.7) / count,
-      size: randRange(rng, 2.0, 3.6),
-      phase: rng() * Math.PI * 2,
-      speed: randRange(rng, 0.7, 1.5),
-      maxOpacity: randRange(rng, 0.25, 0.48),
-    })
-  }
-  return sparkles
-}
-
 export function createSnowField(width, height, rng = Math.random) {
   const safeW = Math.max(1, Number(width) || 1)
   const safeH = Math.max(1, Number(height) || 1)
@@ -169,18 +124,11 @@ export function createSnowField(width, height, rng = Math.random) {
   // Draw far flakes first, near flakes last for clean depth layering
   flakes.sort((a, b) => a.layerIndex - b.layerIndex)
 
-  const { bins, drift, baseline, scratch } = createDriftBuffers(safeW)
-
   return {
     width: safeW,
     height: safeH,
     time: 0,
     flakes,
-    bins,
-    drift,
-    baseline,
-    scratch,
-    sparkles: createSparkles(safeW, rng),
     pointer: {
       active: false,
       hasPrev: false,
@@ -195,16 +143,6 @@ export function createSnowField(width, height, rng = Math.random) {
   }
 }
 
-export function sampleDriftHeight(field, x) {
-  if (!field || field.bins < 2) return 0
-  const t = clamp(x / Math.max(1, field.width), 0, 1)
-  const pos = t * (field.bins - 1)
-  const idx = Math.floor(pos)
-  const next = Math.min(field.bins - 1, idx + 1)
-  const frac = pos - idx
-  return field.drift[idx] * (1 - frac) + field.drift[next] * frac
-}
-
 export function resizeSnowField(field, width, height, rng = Math.random) {
   const safeW = Math.max(1, Number(width) || 1)
   const safeH = Math.max(1, Number(height) || 1)
@@ -215,22 +153,8 @@ export function resizeSnowField(field, width, height, rng = Math.random) {
   const scaleX = safeW / oldW
   const scaleY = safeH / oldH
 
-  // Resample existing snowdrift proportionally so accumulation survives resizes
-  const nextBuffers = createDriftBuffers(safeW)
-  for (let i = 0; i < nextBuffers.bins; i++) {
-    const oldX = (i / (nextBuffers.bins - 1)) * oldW
-    const prevHeight = sampleDriftHeight(field, oldX)
-    const oldBase = baselineDriftAt(oldX, oldW)
-    const excess = Math.max(0, prevHeight - oldBase)
-    nextBuffers.drift[i] = clamp(nextBuffers.baseline[i] + excess, 0.5, MAX_DRIFT_HEIGHT)
-  }
-
   field.width = safeW
   field.height = safeH
-  field.bins = nextBuffers.bins
-  field.drift = nextBuffers.drift
-  field.baseline = nextBuffers.baseline
-  field.scratch = nextBuffers.scratch
 
   for (let i = 0; i < field.flakes.length; i++) {
     field.flakes[i].x = clamp(field.flakes[i].x * scaleX, 0, safeW)
@@ -244,11 +168,9 @@ export function resizeSnowField(field, width, height, rng = Math.random) {
     }
     field.flakes.sort((a, b) => a.layerIndex - b.layerIndex)
   } else if (field.flakes.length > targetCount) {
-    // Drop evenly across layers so proportions remain balanced
     field.flakes.length = targetCount
   }
 
-  field.sparkles = createSparkles(safeW, rng)
   return field
 }
 
@@ -265,20 +187,6 @@ export function updatePointerState(field, x, y, nowMs = Date.now()) {
     p.vx = p.vx * 0.45 + instVx * 0.55
     p.vy = p.vy * 0.45 + instVy * 0.55
     p.windTarget = clamp(p.vx * 0.055, -MAX_WIND_SPEED, MAX_WIND_SPEED)
-
-    // Brushing swiftly near the frosted bottom edge slightly ruffles the snow crust
-    if (cy > field.height - 20 && Math.abs(p.vx) > 170) {
-      const centerBin = Math.round((cx / Math.max(1, field.width)) * (field.bins - 1))
-      const dir = p.vx > 0 ? 1 : -1
-      const brush = Math.min(0.22, Math.abs(p.vx) * 0.00045)
-      if (centerBin >= 0 && centerBin < field.bins) {
-        field.drift[centerBin] = Math.max(field.baseline[centerBin] * 0.72, field.drift[centerBin] - brush)
-        const ahead = centerBin + dir
-        if (ahead >= 0 && ahead < field.bins) {
-          field.drift[ahead] = Math.min(MAX_DRIFT_HEIGHT, field.drift[ahead] + brush * 0.45)
-        }
-      }
-    }
   }
 
   p.x = cx
@@ -296,23 +204,6 @@ export function clearPointerState(field) {
   p.vx = 0
   p.vy = 0
   p.windTarget = 0
-}
-
-function depositSnow(field, x, radius) {
-  const pos = clamp(x / Math.max(1, field.width), 0, 1) * (field.bins - 1)
-  const center = Math.round(pos)
-  const amount = radius * 0.13
-  const weights = [
-    [center - 1, 0.25],
-    [center, 0.5],
-    [center + 1, 0.25],
-  ]
-  for (let i = 0; i < weights.length; i++) {
-    const [idx, w] = weights[i]
-    if (idx >= 0 && idx < field.bins) {
-      field.drift[idx] = Math.min(MAX_DRIFT_HEIGHT, field.drift[idx] + amount * w)
-    }
-  }
 }
 
 export function stepSnowField(field, dtSeconds, nowMs, rng = Math.random) {
@@ -377,9 +268,7 @@ export function stepSnowField(field, dtSeconds, nowMs, rng = Math.random) {
       f.x = -marginX
     }
 
-    const floorY = height - sampleDriftHeight(field, f.x)
-    if (f.y >= floorY) {
-      depositSnow(field, f.x, f.radius)
+    if (f.y >= height + f.radius) {
       // Respawn softly above the top edge
       f.y = -f.radius - rng() * 10
       f.x = rng() * width
@@ -387,21 +276,4 @@ export function stepSnowField(field, dtSeconds, nowMs, rng = Math.random) {
       f.gustVy = 0
     }
   }
-
-  // Smooth lateral diffusion + slow sublimation toward organic baseline
-  const diffuse = Math.min(0.28, dt * 3.0)
-  const melt = 1 - Math.exp(-dt * 0.14)
-  const bins = field.bins
-  const drift = field.drift
-  const baseline = field.baseline
-  const scratch = field.scratch
-
-  for (let i = 0; i < bins; i++) {
-    const left = i > 0 ? drift[i - 1] : drift[i]
-    const right = i < bins - 1 ? drift[i + 1] : drift[i]
-    const avg = (left + drift[i] * 2 + right) * 0.25
-    const smoothed = drift[i] + (avg - drift[i]) * diffuse
-    scratch[i] = clamp(smoothed + (baseline[i] - smoothed) * melt, 0.5, MAX_DRIFT_HEIGHT)
-  }
-  drift.set(scratch)
 }
