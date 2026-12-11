@@ -625,15 +625,56 @@ func columnTypeNames(rows *sql.Rows) []string {
 // (BINARY, VARBINARY, IMAGE, BLOB, BYTEA...). The drivers also return []byte for
 // decimals, GUIDs and text, so only these types are shown as hexadecimal.
 func isBinaryType(typeName string) bool {
-	t := strings.ToUpper(typeName)
+	t := strings.ToUpper(strings.TrimSpace(typeName))
 	return strings.Contains(t, "BINARY") || strings.Contains(t, "BLOB") || t == "IMAGE" || t == "BYTEA" || t == "ROWVERSION"
 }
 
-// valueToStringTyped is valueToString, but binary columns are rendered as 0x… hex like SSMS does.
+func isUniqueIdentifierType(typeName string) bool {
+	return strings.EqualFold(strings.TrimSpace(typeName), "UNIQUEIDENTIFIER")
+}
+
+func isUUIDType(typeName string) bool {
+	return strings.EqualFold(strings.TrimSpace(typeName), "UUID")
+}
+
+func formatUUIDBytes(b []byte, sqlServerOrder bool) (string, bool) {
+	if len(b) != 16 {
+		return "", false
+	}
+	if sqlServerOrder {
+		var u mssql.UniqueIdentifier
+		if err := u.Scan(b); err != nil {
+			return "", false
+		}
+		return u.String(), true
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), true
+}
+
+// valueToStringTyped is valueToString, but formats binary columns as 0x… hex
+// and SQL Server UNIQUEIDENTIFIER / raw UUID bytes as standard GUID strings like SSMS does.
 func valueToStringTyped(v any, types []string, i int) *string {
-	if b, ok := v.([]byte); ok && i < len(types) && isBinaryType(types[i]) {
-		s := "0x" + strings.ToUpper(hex.EncodeToString(b))
-		return &s
+	var raw []byte
+	switch b := v.(type) {
+	case []byte:
+		raw = b
+	case [16]byte:
+		raw = b[:]
+	}
+	if raw != nil && i < len(types) {
+		switch {
+		case isUniqueIdentifierType(types[i]):
+			if s, ok := formatUUIDBytes(raw, true); ok {
+				return &s
+			}
+		case isUUIDType(types[i]):
+			if s, ok := formatUUIDBytes(raw, false); ok {
+				return &s
+			}
+		case isBinaryType(types[i]):
+			s := "0x" + strings.ToUpper(hex.EncodeToString(raw))
+			return &s
+		}
 	}
 	return valueToString(v)
 }
@@ -644,6 +685,13 @@ func valueToString(v any) *string {
 	}
 	var s string
 	switch t := v.(type) {
+	case mssql.UniqueIdentifier:
+		s = t.String()
+	case *mssql.UniqueIdentifier:
+		if t == nil {
+			return nil
+		}
+		s = t.String()
 	case []byte:
 		s = string(t)
 	case string:

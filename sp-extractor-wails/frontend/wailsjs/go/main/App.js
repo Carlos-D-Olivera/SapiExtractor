@@ -142,6 +142,10 @@ export function LoadQueryState(arg1) {
   return window['go']['main']['App']['LoadQueryState'](arg1);
 }
 
+export function LoadScriptRunnerState(arg1) {
+  return window['go']['main']['App']['LoadScriptRunnerState'](arg1);
+}
+
 export function LoadSession() {
   return window['go']['main']['App']['LoadSession']();
 }
@@ -208,6 +212,10 @@ export function SaveObject(arg1, arg2) {
 
 export function SaveQueryState(arg1, arg2) {
   return window['go']['main']['App']['SaveQueryState'](arg1, arg2);
+}
+
+export function SaveScriptRunnerState(arg1, arg2) {
+  return window['go']['main']['App']['SaveScriptRunnerState'](arg1, arg2);
 }
 
 export function SaveReport(arg1, arg2) {

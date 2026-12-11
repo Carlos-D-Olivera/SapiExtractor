@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"sp-extractor-wails/pkg/store"
 )
 
 func TestScanSqlFolderAndRead(t *testing.T) {
@@ -129,5 +131,33 @@ func TestDecodeSqlBytesEncodings(t *testing.T) {
 	}
 	if res := decodeSqlBytes(utf16Be); res != "SELECT 2" {
 		t.Errorf("UTF-16 BE decode mismatch. Got: %s, Want: SELECT 2", res)
+	}
+}
+
+func TestRefreshSavedScriptsRefreshesMetadataAndPrunesDeleted(t *testing.T) {
+	tmpDir := t.TempDir()
+	existing := filepath.Join(tmpDir, "01_keep.sql")
+	missing := filepath.Join(tmpDir, "02_deleted.sql")
+	if err := os.WriteFile(existing, []byte("SELECT 12345;"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	in := store.ScriptRunnerState{
+		Scripts: []store.ScriptItem{
+			{ID: "keep", Path: existing, Name: "01_keep", FileName: "01_keep.sql", Size: 1, ModTime: 1, Enabled: true},
+			{ID: "gone", Path: missing, Name: "02_deleted", FileName: "02_deleted.sql", Enabled: true},
+		},
+		SelectedID: "gone",
+	}
+
+	out := refreshSavedScripts(in)
+	if len(out.Scripts) != 1 || out.Scripts[0].ID != "keep" {
+		t.Fatalf("expected only existing script kept, got %+v", out.Scripts)
+	}
+	if out.Scripts[0].Size != int64(len("SELECT 12345;")) || out.Scripts[0].ModTime <= 1 {
+		t.Errorf("expected refreshed size and modTime, got %+v", out.Scripts[0])
+	}
+	if out.SelectedID != "" {
+		t.Errorf("expected deleted SelectedID to be cleared, got %q", out.SelectedID)
 	}
 }

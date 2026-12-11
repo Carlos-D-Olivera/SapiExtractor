@@ -17,20 +17,10 @@ import {
 import { Compartment, EditorState, EditorSelection, Prec } from '@codemirror/state'
 import SqlContextMenu from './SqlContextMenu'
 import {
-  sql,
-  MSSQL,
-  MySQL,
-  PostgreSQL,
-  SQLDialect,
-  schemaCompletionSource,
-  keywordCompletionSource,
-} from '@codemirror/lang-sql'
-import {
   indentOnInput,
   bracketMatching,
   syntaxHighlighting,
   defaultHighlightStyle,
-  LanguageSupport,
 } from '@codemirror/language'
 import {
   closeBrackets,
@@ -64,26 +54,15 @@ import { createEditorOverview } from '../utils/editorOverview'
 import { createProcedureLinks } from '../utils/procedureLinks'
 import { bookmarkState, createEditorBookmarks } from '../utils/editorBookmarks'
 import { insertNewlineKeepingIndent } from '../utils/editorIndentation'
+import {
+  stripQuotes,
+  cleanOption,
+  extractTablesFromSql,
+  createSqlLanguageSupport,
+  getSchemaCompletionMatch,
+} from '../utils/sqlAutocomplete'
 
-// Dialects with case-insensitive identifiers so names aren't auto-quoted
-const customMSSQL = SQLDialect.define({
-  ...MSSQL.spec,
-  caseInsensitiveIdentifiers: true,
-})
-const customMySQL = SQLDialect.define({
-  ...MySQL.spec,
-  caseInsensitiveIdentifiers: true,
-})
-const customPostgreSQL = SQLDialect.define({
-  ...PostgreSQL.spec,
-  caseInsensitiveIdentifiers: true,
-})
-
-const DIALECTS = {
-  SQL_SERVER: customMSSQL,
-  MYSQL: customMySQL,
-  POSTGRESQL: customPostgreSQL,
-}
+export { stripQuotes, cleanOption, extractTablesFromSql }
 
 const baseTheme = EditorView.theme({
   '&': { height: '100%' },
@@ -217,27 +196,6 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-// Strip surrounding quotes or brackets from autocompleted text ("name", [name], `name`, 'name')
-export function stripQuotes(str) {
-  if (typeof str !== 'string') return str
-  return str.split('.')
-    .map(p => p.trim().replace(/^["'`\[]+|["'`\]]+$/g, ''))
-    .filter(Boolean)
-    .join('.')
-}
-
-export function cleanOption(opt) {
-  if (!opt) return opt
-  const res = { ...opt }
-  if (typeof res.label === 'string') {
-    res.label = stripQuotes(res.label)
-  }
-  if (typeof res.apply === 'string') {
-    res.apply = stripQuotes(res.apply)
-  }
-  return res
-}
-
 export function getIdentifierAtCursor(state, head) {
   if (!state || head == null) return ''
   const line = state.doc.lineAt(head)
@@ -253,60 +211,6 @@ export function getIdentifierAtCursor(state, head) {
   }
   if (start === end) return ''
   return lineText.slice(start, end).trim()
-}
-
-export function extractTablesFromSql(sql) {
-  if (!sql) return []
-  const tables = new Set()
-  const cleanSql = sql
-    .replace(/--.*$/gm, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/'(?:''|[^'])*'/g, ' ')
-
-  const joinRegex = /\b(?:LEFT\s+|RIGHT\s+|FULL\s+|INNER\s+|CROSS\s+)?JOIN\s+([a-zA-Z0-9_#$@.\[\]"`]+)/gi
-  let match
-  while ((match = joinRegex.exec(cleanSql)) !== null) {
-    const clean = stripQuotes(match[1])
-    if (clean) {
-      tables.add(clean.toLowerCase())
-      if (clean.includes('.')) tables.add(clean.split('.').pop().toLowerCase())
-    }
-  }
-
-  const updateRegex = /\bUPDATE\s+([a-zA-Z0-9_#$@.\[\]"`]+)/gi
-  while ((match = updateRegex.exec(cleanSql)) !== null) {
-    const clean = stripQuotes(match[1])
-    if (clean) {
-      tables.add(clean.toLowerCase())
-      if (clean.includes('.')) tables.add(clean.split('.').pop().toLowerCase())
-    }
-  }
-
-  const intoRegex = /\bINTO\s+([a-zA-Z0-9_#$@.\[\]"`]+)/gi
-  while ((match = intoRegex.exec(cleanSql)) !== null) {
-    const clean = stripQuotes(match[1])
-    if (clean) {
-      tables.add(clean.toLowerCase())
-      if (clean.includes('.')) tables.add(clean.split('.').pop().toLowerCase())
-    }
-  }
-
-  const fromRegex = /\bFROM\s+([^;()]+?)(?=\bWHERE\b|\bGROUP\b|\bORDER\b|\bHAVING\b|\bLIMIT\b|\bUNION\b|\bJOIN\b|\bLEFT\b|\bRIGHT\b|\bINNER\b|\bCROSS\b|\bFULL\b|;|\)|$)/gi
-  while ((match = fromRegex.exec(cleanSql)) !== null) {
-    const items = match[1].split(',')
-    for (const item of items) {
-      const trimmed = item.trim()
-      if (!trimmed) continue
-      const firstToken = trimmed.split(/\s+/)[0]
-      const clean = stripQuotes(firstToken)
-      if (clean && !/^(SELECT|WHERE|SET|VALUES|DEFAULT|CASE)$/i.test(clean)) {
-        tables.add(clean.toLowerCase())
-        if (clean.includes('.')) tables.add(clean.split('.').pop().toLowerCase())
-      }
-    }
-  }
-
-  return Array.from(tables)
 }
 
 function createHighlightPlugin(autocompletes) {
@@ -337,84 +241,7 @@ function createHighlightPlugin(autocompletes) {
 }
 
 function sqlLanguage(dbType, schema) {
-  const dialect = DIALECTS[dbType] || customMSSQL
-
-  if (!schema || Object.keys(schema).length === 0) {
-    return sql({
-      dialect,
-      upperCaseKeywords: true,
-    })
-  }
-
-  // Wrap schemaCompletionSource to guarantee no completion ever inserts surrounding quotes
-  // and suggest columns of queried tables when writing SELECT, WHERE, etc.
-  const rawSource = schemaCompletionSource({ dialect, schema })
-
-  const processCompletionResult = (res, context) => {
-    const isDot = Boolean(context.matchBefore(/\.\w*$/))
-    let columnOptions = []
-    if (!isDot) {
-      const docText = context.state.doc.toString()
-      const queriedTables = extractTablesFromSql(docText)
-      if (queriedTables.length > 0) {
-        const seenCols = new Set()
-        for (const tbl of queriedTables) {
-          for (const [key, cols] of Object.entries(schema)) {
-            const lowerKey = key.toLowerCase()
-            if (lowerKey === tbl || lowerKey.endsWith('.' + tbl)) {
-              if (Array.isArray(cols)) {
-                for (const col of cols) {
-                  const colName = typeof col === 'string' ? col : col.label
-                  if (!colName || seenCols.has(colName.toLowerCase())) continue
-                  seenCols.add(colName.toLowerCase())
-                  columnOptions.push({
-                    label: colName,
-                    type: 'property',
-                    detail: key,
-                    boost: 2,
-                  })
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (columnOptions.length === 0) {
-      if (res && res.options) {
-        return { ...res, options: res.options.map(cleanOption) }
-      }
-      return res
-    }
-
-    if (!res) {
-      const word = context.matchBefore(/[\w$#]+/)
-      if (!word && !context.explicit) return null
-      return {
-        from: word ? word.from : context.pos,
-        options: columnOptions.map(cleanOption),
-      }
-    }
-
-    return {
-      ...res,
-      options: [...columnOptions.map(cleanOption), ...(res.options || []).map(cleanOption)],
-    }
-  }
-
-  const cleanSchemaSource = (context) => {
-    const res = rawSource(context)
-    if (res instanceof Promise) {
-      return res.then(r => processCompletionResult(r, context))
-    }
-    return processCompletionResult(res, context)
-  }
-
-  return new LanguageSupport(dialect.language, [
-    dialect.language.data.of({ autocomplete: cleanSchemaSource }),
-    dialect.language.data.of({ autocomplete: keywordCompletionSource(dialect, true) }),
-  ])
+  return createSqlLanguageSupport(dbType, schema)
 }
 
 /**
@@ -728,7 +555,7 @@ export default function SqlEditor({
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           bracketMatching(),
           closeBrackets(),
-          autocompletion(),
+          autocompletion({ getMatch: getSchemaCompletionMatch }),
           rectangularSelection(),
           crosshairCursor(),
           highlightActiveLine(),

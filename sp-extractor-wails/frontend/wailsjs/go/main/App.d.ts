@@ -79,6 +79,8 @@ export function LoadConnections():Promise<Array<config.SavedConnection>>;
 
 export function LoadQueryState(arg1:string):Promise<store.QueryState>;
 
+export function LoadScriptRunnerState(arg1:string):Promise<store.ScriptRunnerState>;
+
 export function LoadSession():Promise<store.Session>;
 
 export function OpenMultipleSqlFiles():Promise<Array<main.ScriptFile>>;
@@ -112,6 +114,8 @@ export function SaveConnection(arg1:config.SavedConnection):Promise<void>;
 export function SaveObject(arg1:string,arg2:db.DbObject):Promise<string>;
 
 export function SaveQueryState(arg1:string,arg2:store.QueryState):Promise<void>;
+
+export function SaveScriptRunnerState(arg1:string,arg2:store.ScriptRunnerState):Promise<void>;
 
 export function SaveReport(arg1:string,arg2:string):Promise<string>;
 
