@@ -49,7 +49,11 @@ func (a *App) DebugProcedure(wsID string, req debug.Request) (debug.Result, erro
 		s.queryCancelMu.Unlock()
 	}()
 
-	res, err := debug.Run(ctx, s.conn, req, debug.Hooks{Format: valueToString, TypeNames: columnTypeNames})
+	res, err := debug.Run(ctx, s.conn, req, debug.Hooks{
+		Format:      valueToString,
+		FormatTyped: valueToStringTyped,
+		TypeNames:   columnTypeNames,
+	})
 	if err != nil {
 		return debug.Result{}, fmt.Errorf("%w", err)
 	}

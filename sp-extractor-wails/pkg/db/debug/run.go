@@ -29,8 +29,9 @@ type Request struct {
 
 // Hooks lets the caller reuse its own value/type formatting for result sets.
 type Hooks struct {
-	Format    func(any) *string
-	TypeNames func(*sql.Rows) []string
+	Format      func(any) *string
+	FormatTyped func(any, []string, int) *string
+	TypeNames   func(*sql.Rows) []string
 }
 
 // ResultSet is a tabular result produced by the procedure.
@@ -241,7 +242,11 @@ func execBatch(ctx context.Context, conn *sql.Conn, batch string, maxRows int, h
 				}
 				row := make([]*string, len(cols))
 				for i, v := range vals {
-					row[i] = h.Format(v)
+					if h.FormatTyped != nil {
+						row[i] = h.FormatTyped(v, set.Types, i)
+					} else {
+						row[i] = h.Format(v)
+					}
 				}
 				set.Rows = append(set.Rows, row)
 			}

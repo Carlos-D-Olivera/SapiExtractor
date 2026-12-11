@@ -200,20 +200,75 @@ func (s *Store) SaveState(key string, st QueryState) error {
 	return writeJSON(filepath.Join(s.dbDir(key), "state.json"), st)
 }
 
-// ResetState removes the saved query tabs (state.json) for a database key.
+// ScriptItem is one SQL script entry open in the Scripts runner tab.
+type ScriptItem struct {
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	FileName string `json:"fileName"`
+	Folder   string `json:"folder"`
+	ModTime  int64  `json:"modTime"`
+	Size     int64  `json:"size"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// ScriptRunnerState is what is kept for a workspace database's Scripts tab.
+type ScriptRunnerState struct {
+	Scripts          []ScriptItem `json:"scripts"`
+	SelectedID       string       `json:"selectedId"`
+	SelectedFolderID string       `json:"selectedFolderId"`
+	RootFolderName   string       `json:"rootFolderName"`
+	SortOrder        string       `json:"sortOrder"`
+	FolderOrder      string       `json:"folderOrder"`
+	UpdatedAt        int64        `json:"updatedAt"`
+}
+
+// LoadScriptRunnerState returns the saved open files of the Scripts tab (empty if none).
+func (s *Store) LoadScriptRunnerState(key string) (ScriptRunnerState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := ScriptRunnerState{Scripts: []ScriptItem{}}
+	if err := readJSON(filepath.Join(s.dbDir(key), "scripts.json"), &st); err != nil {
+		return ScriptRunnerState{Scripts: []ScriptItem{}}, err
+	}
+	if st.Scripts == nil {
+		st.Scripts = []ScriptItem{}
+	}
+	return st, nil
+}
+
+// SaveScriptRunnerState stores the open files and UI selection of the Scripts tab.
+func (s *Store) SaveScriptRunnerState(key string, st ScriptRunnerState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleaned := make([]ScriptItem, 0, len(st.Scripts))
+	for _, it := range st.Scripts {
+		if strings.TrimSpace(it.Path) == "" {
+			continue
+		}
+		cleaned = append(cleaned, it)
+	}
+	st.Scripts = cleaned
+	st.UpdatedAt = time.Now().UnixMilli()
+	return writeJSON(filepath.Join(s.dbDir(key), "scripts.json"), st)
+}
+
+// ResetState removes the saved query tabs (state.json) and script runner files (scripts.json) for a database key.
 func (s *Store) ResetState(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := filepath.Join(s.dbDir(key), "state.json")
-	_ = os.Remove(path + ".tmp")
-	err := os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	var firstErr error
+	for _, name := range []string{"state.json", "scripts.json"} {
+		path := filepath.Join(s.dbDir(key), name)
+		_ = os.Remove(path + ".tmp")
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return err
+	return firstErr
 }
 
-// ResetWorkspaceStates removes state.json for all databases under a specific workspace ID.
+// ResetWorkspaceStates removes state.json and scripts.json for all databases under a specific workspace ID.
 func (s *Store) ResetWorkspaceStates(wsID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,9 +287,11 @@ func (s *Store) ResetWorkspaceStates(wsID string) error {
 	}
 	for _, e := range entries {
 		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
-			path := filepath.Join(workspacesDir, e.Name(), "state.json")
-			_ = os.Remove(path + ".tmp")
-			_ = os.Remove(path)
+			for _, name := range []string{"state.json", "scripts.json"} {
+				path := filepath.Join(workspacesDir, e.Name(), name)
+				_ = os.Remove(path + ".tmp")
+				_ = os.Remove(path)
+			}
 		}
 	}
 	return nil
@@ -279,6 +336,7 @@ type Settings struct {
 	EditorFontFamily  string `json:"editorFontFamily,omitempty"`
 	EditorShowIndent  bool   `json:"editorShowIndent"`
 	EditorShowFolding bool   `json:"editorShowFolding"`
+	SnowEffect        bool   `json:"snowEffect"`
 }
 
 // DefaultSettings are used until the user changes them.
@@ -296,6 +354,7 @@ func DefaultSettings() Settings {
 		EditorFontFamily:  "Consolas",
 		EditorShowIndent:  true,
 		EditorShowFolding: true,
+		SnowEffect:        true,
 	}
 }
 

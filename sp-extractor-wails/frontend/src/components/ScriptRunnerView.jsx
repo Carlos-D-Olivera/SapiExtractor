@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { AlertCircle, Play, Square } from 'lucide-react'
 import ScriptRunnerToolbar from './ScriptRunnerToolbar'
 import ScriptList from './ScriptList'
@@ -54,6 +54,19 @@ function sortScripts(list, order, folderOrder = 'asc') {
   }
 }
 
+function serializeScriptItem(s) {
+  return {
+    id: s.id,
+    path: s.path,
+    name: s.name,
+    fileName: s.fileName,
+    folder: s.folder || '',
+    modTime: s.modTime || 0,
+    size: s.size || 0,
+    enabled: s.enabled !== false,
+  }
+}
+
 export default function ScriptRunnerView({
   workspaceId,
   connInfo,
@@ -69,6 +82,9 @@ export default function ScriptRunnerView({
   const [folderOrder, setFolderOrder] = useState('asc')
   const [runningScriptId, setRunningScriptId] = useState(null)
   const [pausedIndex, setPausedIndex] = useState(0)
+  const [stateLoaded, setStateLoaded] = useState(false)
+  const lastSavedRef = useRef('')
+  const pendingSaveRef = useRef(null)
 
   // Resizing state
   const [leftPanelWidth, setLeftPanelWidth] = useState(() => {
@@ -109,6 +125,104 @@ export default function ScriptRunnerView({
   const hasFolders = useMemo(() => {
     return scripts.some((s) => !!s.folder)
   }, [scripts])
+
+  // Restore saved open script files for this workspace database on mount.
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const api = await go()
+        const st = await api.LoadScriptRunnerState(workspaceId)
+        if (cancelled) return
+        if (st?.scripts?.length) {
+          const restoredScripts = st.scripts.map((s) => ({
+            ...s,
+            folder: s.folder || '',
+            enabled: s.enabled !== false,
+            status: 'idle',
+          }))
+          const savedFolder = st.selectedFolderId || ''
+          const folderHasScripts = restoredScripts.some((s) => (s.folder || '') === savedFolder)
+          const effectiveFolder = folderHasScripts
+            ? savedFolder
+            : (restoredScripts.some((s) => !s.folder) ? '' : (restoredScripts[0].folder || ''))
+          const folderScripts = restoredScripts.filter((s) => (s.folder || '') === effectiveFolder)
+          const effectiveSelectedId = folderScripts.some((s) => s.id === st.selectedId)
+            ? st.selectedId
+            : (folderScripts[0]?.id || null)
+          const effectiveRoot = st.rootFolderName || 'Carpeta Raíz'
+          const effectiveSort = st.sortOrder || 'name-asc'
+          const effectiveFolderOrder = st.folderOrder || 'asc'
+
+          setScripts(restoredScripts)
+          setRootFolderName(effectiveRoot)
+          setSortOrder(effectiveSort)
+          setFolderOrder(effectiveFolderOrder)
+          setSelectedFolderId(effectiveFolder)
+          setSelectedId(effectiveSelectedId)
+
+          lastSavedRef.current = JSON.stringify({
+            scripts: restoredScripts.map(serializeScriptItem),
+            selectedId: effectiveSelectedId || '',
+            selectedFolderId: effectiveFolder,
+            rootFolderName: effectiveRoot,
+            sortOrder: effectiveSort,
+            folderOrder: effectiveFolderOrder,
+          })
+        } else {
+          lastSavedRef.current = JSON.stringify({
+            scripts: [],
+            selectedId: '',
+            selectedFolderId: '',
+            rootFolderName: 'Carpeta Raíz',
+            sortOrder: 'name-asc',
+            folderOrder: 'asc',
+          })
+        }
+        setStateLoaded(true)
+      } catch {
+        // Keep stateLoaded false if backend is unavailable so saved scripts are never wiped.
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [workspaceId])
+
+  const flushSave = useCallback(async () => {
+    const payload = pendingSaveRef.current
+    if (!payload) return
+    pendingSaveRef.current = null
+    const sig = JSON.stringify(payload)
+    if (sig === lastSavedRef.current) return
+    lastSavedRef.current = sig
+    try {
+      const api = await go()
+      await api.SaveScriptRunnerState(workspaceId, { ...payload, updatedAt: 0 })
+    } catch { /* not critical */ }
+  }, [workspaceId])
+
+  useEffect(() => {
+    if (!stateLoaded) return
+    pendingSaveRef.current = {
+      scripts: scripts.map(serializeScriptItem),
+      selectedId: selectedId || '',
+      selectedFolderId: selectedFolderId || '',
+      rootFolderName: rootFolderName || 'Carpeta Raíz',
+      sortOrder,
+      folderOrder,
+    }
+    const id = setTimeout(flushSave, 50)
+    return () => clearTimeout(id)
+  }, [stateLoaded, scripts, selectedId, selectedFolderId, rootFolderName, sortOrder, folderOrder, flushSave])
+
+  useEffect(() => {
+    window.addEventListener('beforeunload', flushSave)
+    return () => {
+      window.removeEventListener('beforeunload', flushSave)
+      flushSave()
+    }
+  }, [flushSave])
 
   // Automatically select the first script of the active folder if the current selection is outside
   useEffect(() => {
@@ -216,6 +330,7 @@ export default function ScriptRunnerView({
       const files = await api.OpenMultipleSqlFiles()
       if (!files || files.length === 0) return
 
+      setStateLoaded(true)
       setScripts((prev) => {
         const existingPaths = new Set(prev.map((s) => s.path))
         const newItems = files
@@ -254,6 +369,7 @@ export default function ScriptRunnerView({
       }
       setSelectedFolderId(initialFolder)
 
+      setStateLoaded(true)
       setScripts((prev) => {
         const existingPaths = new Set(prev.map((s) => s.path))
         const newItems = files
@@ -339,9 +455,11 @@ export default function ScriptRunnerView({
   }
 
   const handleClearList = () => {
+    setStateLoaded(true)
     setScripts([])
     setSelectedId(null)
     setSelectedFolderId('')
+    setRootFolderName('Carpeta Raíz')
     setResults({})
     setContentCache({})
     setRunnerState('idle')

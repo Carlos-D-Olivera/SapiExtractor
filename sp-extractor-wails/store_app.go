@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -72,6 +74,65 @@ func (a *App) SaveQueryState(wsID string, st store.QueryState) error {
 		return err
 	}
 	return a.store.SaveState(s.wsDbKey(wsID), st)
+}
+
+// LoadScriptRunnerState returns the saved open scripts of the workspace's database,
+// refreshing on-disk metadata and omitting files that were deleted from disk.
+func (a *App) LoadScriptRunnerState(wsID string) (store.ScriptRunnerState, error) {
+	s, err := a.getSession(wsID)
+	if err != nil {
+		return store.ScriptRunnerState{Scripts: []store.ScriptItem{}}, err
+	}
+	st, err := a.store.LoadScriptRunnerState(s.wsDbKey(wsID))
+	if err != nil {
+		return store.ScriptRunnerState{Scripts: []store.ScriptItem{}}, err
+	}
+	if wsID == "1" && len(st.Scripts) == 0 {
+		if legacy, lerr := a.store.LoadScriptRunnerState(s.dbKey()); lerr == nil && len(legacy.Scripts) > 0 {
+			st = legacy
+		}
+	}
+	return refreshSavedScripts(st), nil
+}
+
+// SaveScriptRunnerState stores the open scripts and selection state of the Scripts tab.
+func (a *App) SaveScriptRunnerState(wsID string, st store.ScriptRunnerState) error {
+	s, err := a.getSession(wsID)
+	if err != nil {
+		return err
+	}
+	return a.store.SaveScriptRunnerState(s.wsDbKey(wsID), st)
+}
+
+func refreshSavedScripts(st store.ScriptRunnerState) store.ScriptRunnerState {
+	kept := make([]store.ScriptItem, 0, len(st.Scripts))
+	selectedExists := false
+	for _, it := range st.Scripts {
+		if strings.TrimSpace(it.Path) == "" {
+			continue
+		}
+		info, err := os.Stat(it.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+		} else {
+			if info.IsDir() {
+				continue
+			}
+			it.ModTime = info.ModTime().UnixMilli()
+			it.Size = info.Size()
+		}
+		if it.ID == st.SelectedID {
+			selectedExists = true
+		}
+		kept = append(kept, it)
+	}
+	st.Scripts = kept
+	if !selectedExists {
+		st.SelectedID = ""
+	}
+	return st
 }
 
 // ResetQueryState removes the saved query tabs of the workspace's database.
