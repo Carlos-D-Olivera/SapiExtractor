@@ -424,10 +424,7 @@ export default function App() {
       {/* ── Top Bar ── */}
       <header
         ref={headerRef}
-        className={clsx(
-          'relative flex items-center gap-3 px-5 py-3 border-b flex-shrink-0 transition-colors',
-          showSnow ? 'border-sky-200/20' : 'border-surface-600'
-        )}
+        className="relative flex items-center gap-3 px-5 py-3 border-b border-surface-600 flex-shrink-0"
         style={{ background: 'rgb(var(--surface-800) / 0.95)', backdropFilter: 'blur(8px)' }}
       >
         <HeaderSnowEffect enabled={showSnow} containerRef={headerRef} />

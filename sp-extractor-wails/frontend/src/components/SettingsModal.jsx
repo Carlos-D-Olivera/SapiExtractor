@@ -506,7 +506,7 @@ export default function SettingsModal({
                                 Efecto de nieve en la barra superior
                               </label>
                               <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-                                Muestra copos cayendo con profundidad, escarcha suave en el borde inferior y reacción sutil de viento al mover el cursor sobre la cabecera.
+                                Muestra copos de nieve cayendo con profundidad y reacción sutil de viento al mover el cursor sobre la cabecera.
                               </p>
                             </div>
                           </div>

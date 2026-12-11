@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  MAX_DRIFT_HEIGHT,
   MIN_FLAKES,
   MAX_FLAKES,
   isSnowSeason,
@@ -12,7 +11,6 @@ import {
   updatePointerState,
   clearPointerState,
   stepSnowField,
-  sampleDriftHeight,
 } from '../src/utils/snowSimulation.js'
 
 function makeRng(seed = 1234567) {
@@ -50,7 +48,7 @@ test('computeFlakeCount clamps flake density cleanly across widths', () => {
   assert.equal(computeFlakeCount(4000), MAX_FLAKES)
 })
 
-test('createSnowField initializes sorted layers, valid coordinates, and organic frost baseline', () => {
+test('createSnowField initializes sorted layers and valid coordinates', () => {
   const field = createSnowField(1280, 58, makeRng(42))
   assert.equal(field.flakes.length, computeFlakeCount(1280))
   for (let i = 1; i < field.flakes.length; i++) {
@@ -61,12 +59,9 @@ test('createSnowField initializes sorted layers, valid coordinates, and organic 
     assert.ok(Number.isFinite(f.y) && f.y >= -6 && f.y <= 58)
     assert.ok(f.radius > 0 && f.vy > 0)
   }
-  for (let i = 0; i < field.bins; i++) {
-    assert.ok(field.drift[i] > 0.5 && field.drift[i] <= MAX_DRIFT_HEIGHT)
-  }
 })
 
-test('stepSnowField advances smoothly, clamps large dt, accumulates drift without exceeding cap', () => {
+test('stepSnowField advances smoothly, clamps large dt, and recycles flakes at bottom edge', () => {
   const rng = makeRng(99)
   const field = createSnowField(960, 56, rng)
   const initialY = field.flakes[0].y
@@ -76,17 +71,14 @@ test('stepSnowField advances smoothly, clamps large dt, accumulates drift withou
   assert.ok(Math.abs(field.time - 0.05) < 1e-6)
   assert.ok(field.flakes[0].y !== initialY)
 
-  // Run 600 frames (~10 seconds) so many flakes land and deposit into the snowdrift
+  // Run 600 frames (~10 seconds) so flakes cycle continuously
   for (let frame = 0; frame < 600; frame++) {
     stepSnowField(field, 1 / 60, 1000 + frame * 16, rng)
   }
 
   for (const f of field.flakes) {
     assert.ok(Number.isFinite(f.x) && Number.isFinite(f.y))
-  }
-  for (let i = 0; i < field.bins; i++) {
-    assert.ok(Number.isFinite(field.drift[i]))
-    assert.ok(field.drift[i] >= 0.5 && field.drift[i] <= MAX_DRIFT_HEIGHT)
+    assert.ok(f.y <= 56 + f.radius)
   }
 })
 
@@ -110,19 +102,19 @@ test('pointer motion creates directional wind that decays back to calm when curs
   assert.ok(Math.abs(field.pointer.windCurrent) < 0.25, `windCurrent should decay to calm, got ${field.pointer.windCurrent}`)
 })
 
-test('resizeSnowField preserves valid drift profile and adapts flake count', () => {
+test('resizeSnowField adapts flake count cleanly without invalid coordinates', () => {
   const rng = makeRng(11)
   const field = createSnowField(1000, 58, rng)
-  // Simulate extra accumulation in the center
-  const mid = Math.floor(field.bins / 2)
-  field.drift[mid] = MAX_DRIFT_HEIGHT
 
   resizeSnowField(field, 1600, 62, rng)
   assert.equal(field.width, 1600)
   assert.equal(field.height, 62)
   assert.equal(field.flakes.length, computeFlakeCount(1600))
-  assert.ok(sampleDriftHeight(field, 800) > field.baseline[Math.floor(field.bins / 2)], 'center excess should survive resize')
 
   resizeSnowField(field, 900, 56, rng)
   assert.equal(field.flakes.length, computeFlakeCount(900))
+  for (const f of field.flakes) {
+    assert.ok(Number.isFinite(f.x) && f.x >= 0 && f.x <= 900)
+    assert.ok(Number.isFinite(f.y) && f.y >= -12 && f.y <= 56)
+  }
 })
