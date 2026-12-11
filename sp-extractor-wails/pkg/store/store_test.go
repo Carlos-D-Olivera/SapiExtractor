@@ -108,6 +108,67 @@ func TestResetWorkspaceStates(t *testing.T) {
 	}
 }
 
+func TestScriptRunnerStateRoundTripAndReset(t *testing.T) {
+	s := newStore(t)
+	k1 := WorkspaceKey("1", db.SQLServer, "srv", "1433", "db")
+	k2 := WorkspaceKey("2", db.SQLServer, "srv", "1433", "db")
+
+	empty, err := s.LoadScriptRunnerState(k1)
+	if err != nil || len(empty.Scripts) != 0 || empty.Scripts == nil {
+		t.Fatalf("empty script state: %+v %v", empty, err)
+	}
+
+	in := ScriptRunnerState{
+		Scripts: []ScriptItem{
+			{ID: "a", Path: `C:\scripts\01.sql`, Name: "01", FileName: "01.sql", Folder: "", ModTime: 1000, Size: 20, Enabled: true},
+			{ID: "b", Path: `C:\scripts\sub\02.sql`, Name: "02", FileName: "02.sql", Folder: "sub", ModTime: 2000, Size: 40, Enabled: false},
+			{ID: "blank", Path: "   "},
+		},
+		SelectedID:       "b",
+		SelectedFolderID: "sub",
+		RootFolderName:   "scripts",
+		SortOrder:        "manual",
+		FolderOrder:      "desc",
+	}
+	if err := s.SaveScriptRunnerState(k1, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveScriptRunnerState(k2, in); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.LoadScriptRunnerState(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Scripts) != 2 || got.Scripts[0].Enabled != true || got.Scripts[1].Enabled != false {
+		t.Errorf("scripts = %+v", got.Scripts)
+	}
+	if got.SelectedID != "b" || got.SelectedFolderID != "sub" || got.RootFolderName != "scripts" || got.SortOrder != "manual" || got.FolderOrder != "desc" || got.UpdatedAt == 0 {
+		t.Errorf("script state metadata = %+v", got)
+	}
+
+	if err := s.ResetWorkspaceStates("2"); err != nil {
+		t.Fatalf("reset workspace states: %v", err)
+	}
+	after1, _ := s.LoadScriptRunnerState(k1)
+	after2, _ := s.LoadScriptRunnerState(k2)
+	if len(after1.Scripts) != 2 {
+		t.Errorf("workspace 1 scripts must remain intact, got %d", len(after1.Scripts))
+	}
+	if len(after2.Scripts) != 0 {
+		t.Errorf("workspace 2 scripts must be cleared, got %d", len(after2.Scripts))
+	}
+
+	if err := s.ResetState(k1); err != nil {
+		t.Fatalf("reset state: %v", err)
+	}
+	afterReset, _ := s.LoadScriptRunnerState(k1)
+	if len(afterReset.Scripts) != 0 {
+		t.Errorf("workspace 1 scripts after ResetState must be empty, got %d", len(afterReset.Scripts))
+	}
+}
+
 func TestCorruptStateFileDoesNotBreak(t *testing.T) {
 	s := newStore(t)
 	dir := filepath.Join(s.dir, "workspaces", "k")
@@ -238,12 +299,22 @@ func TestSessionAndSettings(t *testing.T) {
 	}
 
 	def, _ := s.LoadSettings()
-	if !def.HistoryEnabled || def.RetentionDays != DefaultRetention || def.MaxEntries != DefaultMaxEntry || def.AutoRestore || !def.CheckUpdates {
+	if !def.HistoryEnabled || def.RetentionDays != DefaultRetention || def.MaxEntries != DefaultMaxEntry || def.AutoRestore || !def.CheckUpdates || !def.SnowEffect {
 		t.Errorf("defaults = %+v", def)
 	}
-	_ = s.SaveSettings(Settings{HistoryEnabled: true, RetentionDays: -5, MaxEntries: 0, AutoRestore: true})
+	_ = s.SaveSettings(Settings{HistoryEnabled: true, RetentionDays: -5, MaxEntries: 0, AutoRestore: true, SnowEffect: false})
 	back, _ := s.LoadSettings()
-	if back.RetentionDays != DefaultRetention || back.MaxEntries != DefaultMaxEntry || !back.AutoRestore {
+	if back.RetentionDays != DefaultRetention || back.MaxEntries != DefaultMaxEntry || !back.AutoRestore || back.SnowEffect {
 		t.Errorf("sanitised settings = %+v", back)
+	}
+
+	// Legacy settings.json without snowEffect must inherit the default (true).
+	legacy := newStore(t)
+	if err := os.WriteFile(filepath.Join(legacy.dir, "settings.json"), []byte(`{"historyEnabled":true,"appTheme":"dark-slate"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, err := legacy.LoadSettings()
+	if err != nil || !loadedLegacy.SnowEffect {
+		t.Errorf("legacy settings should default snowEffect to true, got %+v (%v)", loadedLegacy, err)
 	}
 }

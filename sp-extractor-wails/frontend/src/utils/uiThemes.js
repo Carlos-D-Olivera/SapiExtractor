@@ -261,3 +261,20 @@ export function getSavedAppTheme() {
   } catch { /* ignore */ }
   return 'dark-blue'
 }
+
+export const SNOW_EFFECT_STORAGE_KEY = 'sp_extractor_snow_effect'
+
+export function getSavedSnowEffect() {
+  try {
+    const saved = localStorage.getItem(SNOW_EFFECT_STORAGE_KEY)
+    if (saved === 'false') return false
+    if (saved === 'true') return true
+  } catch { /* ignore */ }
+  return true
+}
+
+export function saveSnowEffectLocal(enabled) {
+  try {
+    localStorage.setItem(SNOW_EFFECT_STORAGE_KEY, enabled ? 'true' : 'false')
+  } catch { /* ignore */ }
+}

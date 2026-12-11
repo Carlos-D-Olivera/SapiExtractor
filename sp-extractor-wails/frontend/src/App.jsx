@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
-  Plug, PlugZap, ArrowUpCircle, AlertCircle
+  Plug, PlugZap, ArrowUpCircle, AlertCircle, Snowflake
 } from 'lucide-react'
 import clsx from 'clsx'
 
@@ -8,7 +8,10 @@ import ConnectionDialog from './components/ConnectionDialog'
 import RestoreSessionModal from './components/RestoreSessionModal'
 import UpdateModal from './components/UpdateModal'
 import SettingsModal from './components/SettingsModal'
+import HeaderSnowEffect from './components/HeaderSnowEffect'
 import WorkspaceView, { DB_LABELS } from './components/WorkspaceView'
+import { isSnowSeason, msUntilNextLocalMidnight } from './utils/snowSimulation'
+import { getSavedSnowEffect, saveSnowEffectLocal } from './utils/uiThemes'
 import appIcon from './assets/SpExtractor.ico'
 
 let goApp = null
@@ -44,6 +47,47 @@ export default function App() {
 
   const [confirmCloseWs, setConfirmCloseWs] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
+  const [snowSeason, setSnowSeason] = useState(() => isSnowSeason())
+  const [snowEffect, setSnowEffect] = useState(() => getSavedSnowEffect())
+  const headerRef = useRef(null)
+  const showSnow = snowSeason && snowEffect
+
+  // Keep seasonal availability (Dec 1 – Dec 24) accurate if the app stays open across midnight
+  useEffect(() => {
+    let timer
+    const scheduleNextCheck = () => {
+      timer = setTimeout(() => {
+        setSnowSeason(isSnowSeason())
+        scheduleNextCheck()
+      }, msUntilNextLocalMidnight())
+    }
+    scheduleNextCheck()
+    return () => clearTimeout(timer)
+  }, [])
+
+  // Keep snow preference synchronized with SettingsModal
+  useEffect(() => {
+    const handleSettingsUpdate = (e) => {
+      if (typeof e.detail?.snowEffect === 'boolean') {
+        setSnowEffect(e.detail.snowEffect)
+        saveSnowEffectLocal(e.detail.snowEffect)
+      }
+    }
+    window.addEventListener('spextractor:settings-updated', handleSettingsUpdate)
+    return () => window.removeEventListener('spextractor:settings-updated', handleSettingsUpdate)
+  }, [])
+
+  const toggleSnowEffect = useCallback(async () => {
+    const next = !snowEffect
+    setSnowEffect(next)
+    saveSnowEffectLocal(next)
+    window.dispatchEvent(new CustomEvent('spextractor:settings-updated', { detail: { snowEffect: next } }))
+    try {
+      const api = await go()
+      const current = await api.GetPersistenceSettings().catch(() => ({}))
+      await api.SetPersistenceSettings({ ...current, snowEffect: next })
+    } catch { /* ignore outside Wails runtime */ }
+  }, [snowEffect])
 
   const handleDirtyChange = useCallback((wsId, isDirty) => {
     setDirtyWorkspaces(prev => {
@@ -124,6 +168,10 @@ export default function App() {
         const api = await go()
         const [session, settings] = await Promise.all([api.LoadSession(), api.GetPersistenceSettings()])
         if (cancelled) return
+        if (typeof settings?.snowEffect === 'boolean') {
+          setSnowEffect(settings.snowEffect)
+          saveSnowEffectLocal(settings.snowEffect)
+        }
         const withDb = (session?.workspaces || []).filter(w => w.dbType && w.dbName)
         if (withDb.length === 0) { setSessionReady(true); return }
         if (settings?.autoRestore) {
@@ -375,11 +423,17 @@ export default function App() {
     <div className="h-full flex flex-col bg-surface-900">
       {/* ── Top Bar ── */}
       <header
-        className="flex items-center gap-3 px-5 py-3 border-b border-surface-600 flex-shrink-0"
-        style={{ background: 'rgba(13,21,32,0.95)', backdropFilter: 'blur(8px)' }}
+        ref={headerRef}
+        className={clsx(
+          'relative flex items-center gap-3 px-5 py-3 border-b flex-shrink-0 transition-colors',
+          showSnow ? 'border-sky-200/20' : 'border-surface-600'
+        )}
+        style={{ background: 'rgb(var(--surface-800) / 0.95)', backdropFilter: 'blur(8px)' }}
       >
+        <HeaderSnowEffect enabled={showSnow} containerRef={headerRef} />
+
         {/* Logo / Title */}
-        <div className="flex items-center gap-2.5">
+        <div className="relative z-10 flex items-center gap-2.5">
           <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-surface-700/40 border border-surface-600/50">
             <img src={appIcon} alt="SapiExtractor" className="w-5 h-5 object-contain" />
           </div>
@@ -401,7 +455,7 @@ export default function App() {
         </div>
 
         {/* ── Workspaces Tabs: 1, 2, + ── */}
-        <div className="flex items-center gap-1.5 ml-2 pl-3 border-l border-surface-600/60" title="Espacios de trabajo (Ctrl+Tab para alternar)">
+        <div className="relative z-10 flex items-center gap-1.5 ml-2 pl-3 border-l border-surface-600/60" title="Espacios de trabajo (Ctrl+Tab para alternar)">
           {workspaces.map(ws => {
             const isAct = ws.id === activeId
             const isConn = !!ws.connInfo
@@ -450,13 +504,32 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex-1" />
+        <div className="relative z-10 flex-1" />
+
+        {/* Seasonal quick toggle for snow effect (Dec 1 – Dec 24 only) */}
+        {snowSeason && (
+          <button
+            type="button"
+            onClick={toggleSnowEffect}
+            title={snowEffect ? 'Ocultar efecto de nieve (1–24 dic)' : 'Mostrar efecto de nieve (1–24 dic)'}
+            aria-label={snowEffect ? 'Ocultar efecto de nieve' : 'Mostrar efecto de nieve'}
+            aria-pressed={snowEffect}
+            className={clsx(
+              'relative z-10 w-7 h-7 rounded-lg flex items-center justify-center border transition-all select-none',
+              snowEffect
+                ? 'bg-sky-400/10 border-sky-300/30 text-sky-200 hover:bg-sky-400/20 hover:border-sky-300/50 shadow-[0_0_10px_rgba(194,231,255,0.16)]'
+                : 'bg-transparent border-transparent text-slate-500 hover:text-slate-300 hover:bg-surface-700/50 hover:border-surface-600/60'
+            )}
+          >
+            <Snowflake className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         {/* A newer version is available */}
         {updateInfo && (
           <button
             onClick={() => setShowUpdate(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600/20 border border-emerald-500/50 text-emerald-300 hover:bg-emerald-600/30 transition-all"
+            className="relative z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600/20 border border-emerald-500/50 text-emerald-300 hover:bg-emerald-600/30 transition-all"
             title={`Hay una versión nueva (v${updateInfo.latest})`}
           >
             <ArrowUpCircle className="w-3.5 h-3.5" />
@@ -466,7 +539,7 @@ export default function App() {
 
         {/* Connection status (active workspace) */}
         {activeWs?.connInfo ? (
-          <div className="flex items-center gap-3">
+          <div className="relative z-10 flex items-center gap-3">
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg glass text-xs">
               <span className="status-dot-green" />
               <span className="text-slate-300 font-medium">
@@ -483,7 +556,7 @@ export default function App() {
             </button>
           </div>
         ) : (
-          <button onClick={() => openConnDialog(activeWs?.pendingConn)} className="btn-primary">
+          <button onClick={() => openConnDialog(activeWs?.pendingConn)} className="relative z-10 btn-primary">
             <Plug className="w-3.5 h-3.5" />
             {activeWs?.pendingConn ? 'Reconectar' : 'Connect'}
           </button>
@@ -533,6 +606,7 @@ export default function App() {
       {showSettings && (
         <SettingsModal
           activeWorkspace={activeWs}
+          snowSeason={snowSeason}
           onClose={() => setShowSettings(false)}
         />
       )}

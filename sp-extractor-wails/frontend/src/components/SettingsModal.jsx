@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   X, Sliders, Code2, Sparkles, History, FolderOutput,
   Save, Check, RotateCcw, Plus, Trash2, CheckSquare, Square,
-  FolderOpen, AlertTriangle, Monitor, Database, Palette
+  FolderOpen, AlertTriangle, Monitor, Database, Palette, Snowflake
 } from 'lucide-react'
 import clsx from 'clsx'
 import {
@@ -10,7 +10,14 @@ import {
   loadStoredAutocompletes,
   saveStoredAutocompletes
 } from './AutocompletesModal'
-import { UI_THEMES, applyAppTheme, getSavedAppTheme } from '../utils/uiThemes'
+import {
+  UI_THEMES,
+  applyAppTheme,
+  getSavedAppTheme,
+  getSavedSnowEffect,
+  saveSnowEffectLocal,
+} from '../utils/uiThemes'
+import { isSnowSeason } from '../utils/snowSimulation'
 import { EDITOR_THEMES, EDITOR_FONTS } from '../utils/editorThemes'
 import ReadOnlySqlViewer from './ReadOnlySqlViewer'
 
@@ -33,7 +40,8 @@ const ROW_LIMIT_OPTIONS = [
 export default function SettingsModal({
   activeWorkspace,
   onClose,
-  initialTab = 'general'
+  initialTab = 'general',
+  snowSeason = isSnowSeason(),
 }) {
   const [activeTab, setActiveTab] = useState(initialTab)
   const [loading, setLoading] = useState(true)
@@ -51,7 +59,8 @@ export default function SettingsModal({
     editorTheme: 'one-dark',
     editorShowIndent: true,
     editorShowFolding: true,
-    appTheme: 'dark-blue',
+    appTheme: getSavedAppTheme(),
+    snowEffect: getSavedSnowEffect(),
     defaultRowLimit: 100,
     defaultOutDir: '',
     includeDropHeader: true,
@@ -106,6 +115,7 @@ export default function SettingsModal({
             editorShowIndent: localShowIndent,
             editorShowFolding: localShowFolding,
             appTheme: localAppTheme,
+            snowEffect: typeof st.snowEffect === 'boolean' ? st.snowEffect : getSavedSnowEffect(),
             defaultRowLimit: st.defaultRowLimit !== undefined ? st.defaultRowLimit : 100,
             defaultOutDir: st.defaultOutDir || '',
             includeDropHeader: st.includeDropHeader !== false,
@@ -132,16 +142,30 @@ export default function SettingsModal({
     return () => window.removeEventListener('keydown', handleKey)
   }, [onClose])
 
+  // Stay in sync if the quick toggle in the header changes snowEffect while modal is open
+  useEffect(() => {
+    const handleExternalUpdate = (e) => {
+      if (typeof e.detail?.snowEffect === 'boolean') {
+        setSettings(prev => (prev.snowEffect === e.detail.snowEffect ? prev : { ...prev, snowEffect: e.detail.snowEffect }))
+      }
+    }
+    window.addEventListener('spextractor:settings-updated', handleExternalUpdate)
+    return () => window.removeEventListener('spextractor:settings-updated', handleExternalUpdate)
+  }, [])
+
   // Save settings change to backend & dispatch event
   const persistSettings = useCallback(async (newSettings) => {
     setSaving(true)
+    let merged = { ...newSettings }
     try {
       const api = await go()
       // Preserve any other settings fields (e.g. checkUpdates, skippedVersion)
       const current = await api.GetPersistenceSettings().catch(() => ({}))
-      const merged = { ...current, ...newSettings }
+      merged = { ...current, ...newSettings }
       await api.SetPersistenceSettings(merged)
-
+    } catch (e) {
+      console.error('Error guardando configuración:', e)
+    } finally {
       // Sync local storage & live effects
       try {
         if (newSettings.editorFontSize) {
@@ -153,6 +177,9 @@ export default function SettingsModal({
         if (newSettings.appTheme) {
           localStorage.setItem('sp_extractor_app_theme', newSettings.appTheme)
           applyAppTheme(newSettings.appTheme)
+        }
+        if (typeof newSettings.snowEffect === 'boolean') {
+          saveSnowEffectLocal(newSettings.snowEffect)
         }
         if (newSettings.editorTheme) {
           localStorage.setItem('sp_extractor_editor_theme', newSettings.editorTheme)
@@ -173,9 +200,6 @@ export default function SettingsModal({
 
       setSavedNotice(true)
       setTimeout(() => setSavedNotice(false), 2000)
-    } catch (e) {
-      console.error('Error guardando configuración:', e)
-    } finally {
       setSaving(false)
     }
   }, [])
@@ -458,6 +482,58 @@ export default function SettingsModal({
                         )
                       })}
                     </div>
+
+                    {/* Seasonal Visual Effects (Dec 1 – Dec 24 only) */}
+                    {snowSeason && (
+                      <div className="space-y-2.5 pt-2 border-t border-surface-700/60">
+                        <div>
+                          <h4 className="text-xs font-semibold text-white">Efectos Visuales de Temporada</h4>
+                          <p className="text-[11px] text-slate-400">
+                            Disponible del 1 al 24 de diciembre.
+                          </p>
+                        </div>
+
+                        <div className="p-4 rounded-xl glass border border-surface-600/60 flex items-center justify-between gap-4">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-sky-400/10 border border-sky-300/30 text-sky-200 flex-shrink-0 mt-0.5">
+                              <Snowflake className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <label
+                                htmlFor="settings-snow-effect"
+                                className="text-xs font-medium text-slate-200 cursor-pointer block"
+                              >
+                                Efecto de nieve en la barra superior
+                              </label>
+                              <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                                Muestra copos cayendo con profundidad, escarcha suave en el borde inferior y reacción sutil de viento al mover el cursor sobre la cabecera.
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            id="settings-snow-effect"
+                            type="button"
+                            role="switch"
+                            aria-checked={settings.snowEffect}
+                            onClick={() => updateSetting('snowEffect', !settings.snowEffect)}
+                            className={clsx(
+                              'relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full border transition-colors cursor-pointer',
+                              settings.snowEffect
+                                ? 'bg-sky-500/80 border-sky-300/60'
+                                : 'bg-surface-800 border-surface-600'
+                            )}
+                          >
+                            <span
+                              className={clsx(
+                                'inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform',
+                                settings.snowEffect ? 'translate-x-4' : 'translate-x-0.5'
+                              )}
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
