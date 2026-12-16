@@ -202,6 +202,7 @@ export namespace config {
 	    }
 	}
 	export class SavedConnection {
+	    name?: string;
 	    dbType: string;
 	    host: string;
 	    port: string;
@@ -217,6 +218,7 @@ export namespace config {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
 	        this.dbType = source["dbType"];
 	        this.host = source["host"];
 	        this.port = source["port"];
@@ -233,6 +235,7 @@ export namespace config {
 export namespace db {
 	
 	export class ConnInfo {
+	    name?: string;
 	    dbType: string;
 	    host: string;
 	    port: string;
@@ -246,6 +249,7 @@ export namespace db {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
 	        this.dbType = source["dbType"];
 	        this.host = source["host"];
 	        this.port = source["port"];
@@ -1280,6 +1284,7 @@ export namespace store {
 	export class SessionWorkspace {
 	    id: string;
 	    view: string;
+	    name?: string;
 	    dbType: string;
 	    host: string;
 	    port: string;
@@ -1294,6 +1299,7 @@ export namespace store {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
 	        this.view = source["view"];
+	        this.name = source["name"];
 	        this.dbType = source["dbType"];
 	        this.host = source["host"];
 	        this.port = source["port"];

@@ -19,6 +19,7 @@ import RelationsPanel from './RelationsPanel'
 import ScriptsPanel from './ScriptsPanel'
 import ScriptRunnerView from './ScriptRunnerView'
 import appIcon from '../assets/SpExtractor.ico'
+import { normalizeConnectionName } from '../utils/connectionDisplay'
 
 // ---------- Constants ----------
 export const OBJECT_TYPES = [
@@ -711,7 +712,7 @@ export default function WorkspaceView({
           <QueryWorkspace
             key={connSeq}
             workspaceId={workspaceId}
-            connLabel={`${connInfo.dbName} · ${DB_LABELS[connInfo.dbType] || connInfo.dbType}`}
+            connLabel={[normalizeConnectionName(connInfo.name), connInfo.dbName, DB_LABELS[connInfo.dbType] || connInfo.dbType].filter(Boolean).join(' · ')}
             dbType={connInfo.dbType}
             incomingSql={incomingSql}
             active={isActive && view === 'query'}
@@ -789,7 +790,14 @@ export default function WorkspaceView({
                   <h2 className="text-lg font-semibold text-white mb-1">Espacio de trabajo {workspaceId} sin conexión</h2>
                   {pendingConn ? (
                     <p className="text-sm text-slate-500 mb-4">
-                      En tu sesión anterior este espacio estaba conectado a <span className="text-slate-300 font-medium">{pendingConn.dbName}</span>{' '}
+                      En tu sesión anterior este espacio estaba conectado a{' '}
+                      {normalizeConnectionName(pendingConn.name) && (
+                        <>
+                          <span className="text-brand-light font-semibold">{normalizeConnectionName(pendingConn.name)}</span>
+                          <span className="text-slate-500 mx-1">·</span>
+                        </>
+                      )}
+                      <span className="text-slate-300 font-medium">{pendingConn.dbName}</span>{' '}
                       ({pendingConn.host}). Tus consultas de esa base se recuperan al reconectar.
                     </p>
                   ) : (

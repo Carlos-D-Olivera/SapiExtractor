@@ -23,6 +23,7 @@ const (
 
 // ConnInfo holds all parameters needed to open a database connection.
 type ConnInfo struct {
+	Name     string       `json:"name,omitempty"`
 	DbType   DatabaseType `json:"dbType"`
 	Host     string       `json:"host"`
 	Port     string       `json:"port"`

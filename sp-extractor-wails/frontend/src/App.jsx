@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
-  Plug, PlugZap, ArrowUpCircle, AlertCircle, Snowflake
+  Plug, PlugZap, ArrowUpCircle, AlertCircle, Snowflake, User
 } from 'lucide-react'
 import clsx from 'clsx'
 
@@ -12,6 +12,12 @@ import HeaderSnowEffect from './components/HeaderSnowEffect'
 import WorkspaceView, { DB_LABELS } from './components/WorkspaceView'
 import { isSnowSeason, msUntilNextLocalMidnight } from './utils/snowSimulation'
 import { getSavedSnowEffect, saveSnowEffectLocal } from './utils/uiThemes'
+import {
+  formatTopBarConnection,
+  formatWorkspaceCompareLabel,
+  formatWorkspaceTooltip,
+  normalizeConnectionName,
+} from './utils/connectionDisplay'
 import appIcon from './assets/SpExtractor.ico'
 
 let goApp = null
@@ -130,6 +136,7 @@ export default function App() {
   }, [loadSavedConns])
 
   const activeWs = workspaces.find(w => w.id === activeId) || workspaces[0]
+  const topBarConn = activeWs?.connInfo ? formatTopBarConnection(activeWs.connInfo, DB_LABELS) : null
 
   // ---- Previous session: offer to restore it, and keep it saved ----
   const sameConn = (c, w) => c.dbType === w.dbType && c.host === w.host && c.port === w.port && c.dbName === w.dbName && c.user === w.user
@@ -141,9 +148,17 @@ export default function App() {
     const rebuilt = await Promise.all((session.workspaces || []).map(async (w) => {
       const base = { id: w.id, connInfo: null, pendingConn: null, view: 'objects' }
       if (!w.dbType || !w.dbName) return base
-      const conn = { dbType: w.dbType, host: w.host, port: w.port, dbName: w.dbName, user: w.user }
-      if (!selectedIds.has(w.id)) return base
       const match = saved.find(c => sameConn(c, w) && c.rememberPassword && c.passwordBase64)
+      const savedAny = match || saved.find(c => sameConn(c, w))
+      const conn = {
+        name: normalizeConnectionName(w.name) || normalizeConnectionName(savedAny?.name),
+        dbType: w.dbType,
+        host: w.host,
+        port: w.port,
+        dbName: w.dbName,
+        user: w.user,
+      }
+      if (!selectedIds.has(w.id)) return base
       if (!match) return { ...base, pendingConn: conn }
       const info = { ...conn, password: atob(match.passwordBase64), rememberPassword: true }
       try {
@@ -260,6 +275,7 @@ export default function App() {
             return {
               id: w.id,
               view: w.view,
+              name: normalizeConnectionName(c?.name),
               dbType: c?.dbType || '',
               host: c?.host || '',
               port: c?.port || '',
@@ -368,19 +384,21 @@ export default function App() {
   }
 
   const handleWorkspaceConnect = async (info) => {
-    setWorkspaces(prev => prev.map(w => w.id === activeId ? { ...w, connInfo: info, pendingConn: null, view: 'objects' } : w))
+    const normalizedInfo = { ...info, name: normalizeConnectionName(info.name) }
+    setWorkspaces(prev => prev.map(w => w.id === activeId ? { ...w, connInfo: normalizedInfo, pendingConn: null, view: 'objects' } : w))
     setShowConnDialog(false)
 
     try {
       const api = await go()
       await api.SaveConnection({
-        dbType: info.dbType,
-        host: info.host,
-        port: info.port,
-        dbName: info.dbName,
-        user: info.user,
-        rememberPassword: info.rememberPassword,
-        passwordBase64: info.rememberPassword ? btoa(info.password) : '',
+        name: normalizedInfo.name,
+        dbType: normalizedInfo.dbType,
+        host: normalizedInfo.host,
+        port: normalizedInfo.port,
+        dbName: normalizedInfo.dbName,
+        user: normalizedInfo.user,
+        rememberPassword: normalizedInfo.rememberPassword,
+        passwordBase64: normalizedInfo.rememberPassword ? btoa(normalizedInfo.password) : '',
         lastUsed: Date.now(),
       })
       await loadSavedConns()
@@ -460,7 +478,7 @@ export default function App() {
               <div key={ws.id} className="relative group flex items-center">
                 <button
                   onClick={() => setActiveId(ws.id)}
-                  title={isConn ? `Espacio ${ws.id}: ${ws.connInfo.dbName} (${ws.connInfo.host})` : `Espacio ${ws.id} (Sin conexión)`}
+                  title={formatWorkspaceTooltip(ws.id, ws.connInfo)}
                   className={clsx(
                     'w-7 h-7 rounded-md text-xs flex items-center justify-center transition-all select-none',
                     isConn
@@ -535,19 +553,39 @@ export default function App() {
         )}
 
         {/* Connection status (active workspace) */}
-        {activeWs?.connInfo ? (
-          <div className="relative z-10 flex items-center gap-3">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg glass text-xs">
-              <span className="status-dot-green" />
-              <span className="text-slate-300 font-medium">
-                {activeWs.connInfo.dbName}
+        {topBarConn ? (
+          <div className="relative z-10 flex items-center gap-3 min-w-0">
+            <div
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg glass text-xs min-w-0 max-w-[52vw]"
+              title={topBarConn.tooltip}
+            >
+              <span className="status-dot-green flex-shrink-0" />
+              {topBarConn.connName && (
+                <>
+                  <span className="text-brand-light font-semibold truncate max-w-[180px]">
+                    {topBarConn.connName}
+                  </span>
+                  <span className="text-slate-500 flex-shrink-0">·</span>
+                </>
+              )}
+              <span className="text-slate-300 font-medium truncate max-w-[180px]">
+                {topBarConn.dbName}
               </span>
-              <span className="text-slate-500">·</span>
-              <span className="text-slate-500">{DB_LABELS[activeWs.connInfo.dbType] || activeWs.connInfo.dbType}</span>
-              <span className="text-slate-500">·</span>
-              <span className="text-slate-500">{activeWs.connInfo.host}</span>
+              <span className="text-slate-500 flex-shrink-0">·</span>
+              <span className="text-slate-500 flex-shrink-0">{topBarConn.dbTypeLabel}</span>
+              <span className="text-slate-500 flex-shrink-0">·</span>
+              <span className="text-slate-500 truncate max-w-[160px]">{topBarConn.host}</span>
+              {topBarConn.user && (
+                <>
+                  <span className="text-slate-500 flex-shrink-0">·</span>
+                  <span className="inline-flex items-center gap-1 text-slate-300 truncate max-w-[140px]">
+                    <User className="w-3 h-3 text-slate-400 flex-shrink-0" />
+                    <span className="truncate">{topBarConn.user}</span>
+                  </span>
+                </>
+              )}
             </div>
-            <button onClick={handleWorkspaceDisconnect} className="btn-danger text-xs py-1.5 px-3">
+            <button onClick={handleWorkspaceDisconnect} className="btn-danger text-xs py-1.5 px-3 flex-shrink-0">
               <PlugZap className="w-3.5 h-3.5" />
               Disconnect
             </button>
@@ -579,7 +617,7 @@ export default function App() {
               .map(o => ({
                 id: o.id,
                 dbType: o.connInfo.dbType,
-                label: `${o.connInfo.dbName} @ ${o.connInfo.host} (espacio ${o.id})`,
+                label: formatWorkspaceCompareLabel(o.id, o.connInfo),
               }))}
           />
         ))}
@@ -588,7 +626,7 @@ export default function App() {
       {/* Connection dialog for the active workspace */}
       {showConnDialog && (
         <ConnectionDialog
-          key={`${activeId}-${dialogInitial?.dbName || ''}`}
+          key={`${activeId}-${dialogInitial?.name || ''}-${dialogInitial?.dbName || ''}`}
           workspaceId={activeId}
           initialForm={dialogInitial}
           onConnect={handleWorkspaceConnect}
@@ -643,7 +681,9 @@ export default function App() {
                   {confirmCloseWs.isDisconnectOnly ? 'Desconectar espacio de trabajo' : 'Cerrar espacio de trabajo'}
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5 truncate">
-                  Espacio {confirmCloseWs.id} {confirmCloseWs.connInfo?.dbName ? `· ${confirmCloseWs.connInfo.dbName}` : ''}
+                  Espacio {confirmCloseWs.id}
+                  {normalizeConnectionName(confirmCloseWs.connInfo?.name) ? ` · ${normalizeConnectionName(confirmCloseWs.connInfo?.name)}` : ''}
+                  {confirmCloseWs.connInfo?.dbName ? ` · ${confirmCloseWs.connInfo.dbName}` : ''}
                 </p>
               </div>
             </div>
