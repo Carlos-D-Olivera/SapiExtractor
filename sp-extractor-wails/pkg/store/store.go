@@ -613,6 +613,7 @@ func (s *Store) ClearHistory(key string) error {
 type SessionWorkspace struct {
 	ID     string `json:"id"`
 	View   string `json:"view"`
+	Name   string `json:"name,omitempty"`
 	DbType string `json:"dbType"`
 	Host   string `json:"host"`
 	Port   string `json:"port"`

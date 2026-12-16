@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
-import { X, Database, Server, User, Lock, Eye, EyeOff, Trash2, Clock, ChevronDown } from 'lucide-react'
+import { X, Database, Server, User, Lock, Eye, EyeOff, Trash2, Clock, ChevronDown, Tag } from 'lucide-react'
 import clsx from 'clsx'
+import { formatRecentConnection, normalizeConnectionName } from '../utils/connectionDisplay'
 
 const DB_TYPES = [
   { value: 'SQL_SERVER', label: 'SQL Server', defaultPort: '1433' },
@@ -9,6 +10,7 @@ const DB_TYPES = [
 ]
 
 const EMPTY_FORM = {
+  name: '',
   dbType: 'SQL_SERVER',
   host: 'localhost',
   port: '1433',
@@ -20,7 +22,7 @@ const EMPTY_FORM = {
 
 export default function ConnectionDialog({ workspaceId = '1', initialForm, onConnect, onClose, savedConnections, onDeleteConnection }) {
   // initialForm (e.g. a connection from the previous session) prefills everything except the password.
-  const [form, setForm] = useState(() => (initialForm ? { ...EMPTY_FORM, ...initialForm, password: '', rememberPassword: true } : EMPTY_FORM))
+  const [form, setForm] = useState(() => (initialForm ? { ...EMPTY_FORM, ...initialForm, name: initialForm.name || '', password: '', rememberPassword: true } : EMPTY_FORM))
   const [showPassword, setShowPassword] = useState(false)
   const [databases, setDatabases] = useState([])
   const [loadingDbs, setLoadingDbs] = useState(false)
@@ -59,8 +61,9 @@ export default function ConnectionDialog({ workspaceId = '1', initialForm, onCon
     setError('')
     try {
       const { Connect } = await import('../../wailsjs/go/main/App')
-      await Connect(workspaceId, { ...form })
-      onConnect({ ...form })
+      const payload = { ...form, name: normalizeConnectionName(form.name) }
+      await Connect(workspaceId, payload)
+      onConnect(payload)
     } catch (e) {
       setError(e.toString())
     } finally {
@@ -70,6 +73,7 @@ export default function ConnectionDialog({ workspaceId = '1', initialForm, onCon
 
   const loadSaved = (conn) => {
     setForm({
+      name: conn.name || '',
       dbType: conn.dbType || 'SQL_SERVER',
       host: conn.host || '',
       port: conn.port || '',
@@ -127,27 +131,55 @@ export default function ConnectionDialog({ workspaceId = '1', initialForm, onCon
                   <Clock className="w-8 h-8 mx-auto mb-2 opacity-30" />
                   No recent connections
                 </div>
-              ) : savedConnections.map((conn, i) => (
-                <div key={i} className="glass-hover rounded-xl p-3 flex items-center gap-3 group cursor-pointer"
-                     onClick={() => loadSaved(conn)}>
-                  <div className="p-2 rounded-lg bg-brand-dark/30">
-                    <Server className="w-3.5 h-3.5 text-brand-light" />
+              ) : savedConnections.map((conn, i) => {
+                const recent = formatRecentConnection(conn)
+                return (
+                  <div key={i} className="glass-hover rounded-xl p-3 flex items-center gap-3 group cursor-pointer"
+                       onClick={() => loadSaved(conn)}>
+                    <div className="p-2 rounded-lg bg-brand-dark/30">
+                      <Server className="w-3.5 h-3.5 text-brand-light" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-medium text-white truncate" title={recent.fullTitle}>
+                        {recent.connName && (
+                          <>
+                            <span className="text-brand-light font-semibold">{recent.connName}</span>
+                            <span className="text-slate-500 mx-1.5">·</span>
+                          </>
+                        )}
+                        <span>{recent.dbName}</span>
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">{recent.subtitle}</p>
+                    </div>
+                    <button
+                      className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-all"
+                      onClick={e => { e.stopPropagation(); onDeleteConnection(conn) }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium text-white truncate">{conn.dbName || '(no database)'}</p>
-                    <p className="text-xs text-slate-500">{conn.dbType?.replace('_', ' ')} · {conn.host}:{conn.port}</p>
-                  </div>
-                  <button
-                    className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-all"
-                    onClick={e => { e.stopPropagation(); onDeleteConnection(conn) }}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                )
+              })}
             </div>
           ) : (
             <div className="p-6 space-y-4">
+              {/* Connection Name */}
+              <div>
+                <label className="text-xs font-medium text-slate-400 block mb-1.5">
+                  Connection Name <span className="text-slate-500 font-normal">(optional)</span>
+                </label>
+                <div className="relative">
+                  <Tag className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
+                  <input
+                    className="input-field pl-8"
+                    placeholder="e.g. Production, QA, Local Dev"
+                    maxLength={80}
+                    value={form.name}
+                    onChange={e => set('name', e.target.value)}
+                  />
+                </div>
+              </div>
+
               {/* DB Type */}
               <div>
                 <label className="text-xs font-medium text-slate-400 block mb-1.5">Database Engine</label>
