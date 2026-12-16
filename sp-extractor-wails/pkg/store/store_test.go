@@ -283,14 +283,14 @@ func TestSessionAndSettings(t *testing.T) {
 		t.Fatalf("empty session: %+v %v", empty, err)
 	}
 	in := Session{ActiveID: "2", Workspaces: []SessionWorkspace{
-		{ID: "1", View: "query", DbType: "SQL_SERVER", Host: "h", Port: "1433", DbName: "Ventas", User: "sa"},
+		{ID: "1", View: "query", Name: "Prod Ventas", DbType: "SQL_SERVER", Host: "h", Port: "1433", DbName: "Ventas", User: "sa"},
 		{ID: "2", View: "objects"},
 	}}
 	if err := s.SaveSession(in); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := s.LoadSession()
-	if got.ActiveID != "2" || len(got.Workspaces) != 2 || !got.Workspaces[0].Connected() || got.Workspaces[1].Connected() {
+	if got.ActiveID != "2" || len(got.Workspaces) != 2 || !got.Workspaces[0].Connected() || got.Workspaces[0].Name != "Prod Ventas" || got.Workspaces[1].Connected() {
 		t.Errorf("session = %+v", got)
 	}
 	raw, _ := os.ReadFile(filepath.Join(s.dir, "session.json"))

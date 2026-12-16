@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"sp-extractor-wails/pkg/db"
@@ -22,6 +23,7 @@ var typeLabels = map[db.DatabaseType]string{
 
 // SavedConnection mirrors the Java SavedConnection model.
 type SavedConnection struct {
+	Name             string          `json:"name,omitempty"`
 	DbType           db.DatabaseType `json:"dbType"`
 	Host             string          `json:"host"`
 	Port             string          `json:"port"`
@@ -72,7 +74,11 @@ func (c *SavedConnection) DisplayName() string {
 	if label == "" {
 		label = string(c.DbType)
 	}
-	return dbName + " [" + label + " - " + server + port + "]"
+	base := dbName + " [" + label + " - " + server + port + "]"
+	if name := strings.TrimSpace(c.Name); name != "" {
+		return name + " · " + base
+	}
+	return base
 }
 
 // configPath returns the path to the connections JSON file.
@@ -111,6 +117,7 @@ func LoadConnections() ([]SavedConnection, error) {
 
 // SaveConnection upserts a connection and persists the list to disk.
 func SaveConnection(conn SavedConnection) error {
+	conn.Name = strings.TrimSpace(conn.Name)
 	list, _ := LoadConnections()
 	filtered := list[:0]
 	for _, c := range list {
