@@ -10,6 +10,7 @@ const server = await createServer({
 })
 after(() => server.close())
 const { ResultArea } = await server.ssrLoadModule('/src/components/QueryWorkspace.jsx')
+const { default: ScriptResultPanel } = await server.ssrLoadModule('/src/components/ScriptResultPanel.jsx')
 const { default: BookmarkToolbar } = await server.ssrLoadModule('/src/components/BookmarkToolbar.jsx')
 
 test('shows bookmark controls only for procedure scripts', () => {
@@ -63,4 +64,99 @@ test('keeps PRINT output visible', () => {
 
 test('renders SQL execution errors without a response', () => {
   assert.match(renderResult(null, 'messages', 'Invalid object name'), /Invalid object name/)
+})
+
+test('renders selectable grid coordinates in QueryWorkspace and ScriptResultPanel', () => {
+  const queryHtml = renderResult({
+    sets: [{ columns: ['id', 'name'], types: ['INT', 'VARCHAR'], rows: [['1', 'Alpha'], ['2', 'Beta']], truncated: false }],
+    messages: [],
+    message: '1 conjunto(s) de resultados, 2 fila(s).',
+    durationMs: 2,
+    rowCount: 2,
+  })
+  assert.match(queryHtml, /data-grid-row="0"/)
+  assert.match(queryHtml, /data-grid-col="1"/)
+  assert.match(queryHtml, />Alpha<\/td>/)
+
+  const scriptHtml = renderToStaticMarkup(createElement(ScriptResultPanel, {
+    script: { fileName: 'test.sql' },
+    result: {
+      success: true,
+      durationMs: 3,
+      response: {
+        message: 'OK',
+        rowCount: 1,
+        sets: [{ columns: ['code'], rows: [['OK-1']] }],
+      },
+    },
+    isRunning: false,
+  }))
+  assert.match(scriptHtml, /data-grid-row="0"/)
+  assert.match(scriptHtml, /data-grid-col="0"/)
+  assert.match(scriptHtml, />OK-1<\/td>/)
+  assert.doesNotMatch(queryHtml, /cursor-cell/)
+  assert.doesNotMatch(scriptHtml, /cursor-cell/)
+
+  // Large result sets (>120 rows) virtualize initial DOM render instead of mounting every row at once
+  const bigRows = Array.from({ length: 500 }, (_, i) => [String(i), `Row ${i}`])
+  const bigHtml = renderResult({
+    sets: [{ columns: ['id', 'label'], types: ['INT', 'VARCHAR'], rows: bigRows, truncated: false }],
+    messages: [],
+    message: '500 fila(s).',
+    durationMs: 4,
+    rowCount: 500,
+  })
+  assert.match(bigHtml, /data-grid-row="0"/)
+  assert.doesNotMatch(bigHtml, /data-grid-row="499"/)
+})
+
+test('renders grid edit toggle for editable and missing-PK result sets', () => {
+  const editableHtml = renderResult({
+    sets: [{
+      columns: ['Id', 'Name'],
+      types: ['INT', 'NVARCHAR'],
+      rows: [['1', 'Alice']],
+      truncated: false,
+      editMeta: {
+        editable: true,
+        schema: 'dbo',
+        table: 'Users',
+        keyKind: 'PRIMARY_KEY',
+        keyColumns: ['Id'],
+        keyColumnIndices: [0],
+        columns: [
+          { index: 0, resultName: 'Id', sourceColumn: 'Id', dataType: 'int', nullable: false, isKey: true, editable: false, readOnlyReason: 'Columna IDENTITY' },
+          { index: 1, resultName: 'Name', sourceColumn: 'Name', dataType: 'nvarchar(50)', nullable: false, isKey: false, editable: true },
+        ],
+      },
+    }],
+    messages: [],
+    message: '1 fila(s).',
+    durationMs: 2,
+    rowCount: 1,
+  })
+  assert.match(editableHtml, />Editar<\/button>/)
+  assert.match(editableHtml, /Activar edición en grilla \(dbo\.Users · PK: Id\)/)
+
+  const missingPkHtml = renderResult({
+    sets: [{
+      columns: ['Name'],
+      types: ['NVARCHAR'],
+      rows: [['Alice']],
+      truncated: false,
+      editMeta: {
+        editable: false,
+        schema: 'dbo',
+        table: 'Users',
+        missingKeyColumns: ['Id'],
+        reason: 'Incluye la llave primaria (Id) en el SELECT para habilitar la edición en dbo.Users.',
+      },
+    }],
+    messages: [],
+    message: '1 fila(s).',
+    durationMs: 2,
+    rowCount: 1,
+  })
+  assert.match(missingPkHtml, /Incluye PK \(Id\) para editar/)
+  assert.match(missingPkHtml, /disabled=""/)
 })

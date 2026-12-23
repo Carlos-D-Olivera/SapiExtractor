@@ -1,16 +1,28 @@
-import { useState, useCallback, useRef, useEffect } from 'react'
-import { Play, Plus, X, Loader2, AlertCircle, Ban, Clock, Table2, Trash2, Sparkles, FileCode2, FileSpreadsheet, Check, History, RotateCcw, Save, MessageSquare, Copy } from 'lucide-react'
+import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
+import { Play, Plus, X, Loader2, AlertCircle, Ban, Clock, Table2, Trash2, Sparkles, FileCode2, FileSpreadsheet, Check, History, RotateCcw, Save, MessageSquare, Copy, Pencil, KeyRound, Eye, Undo2 } from 'lucide-react'
 import clsx from 'clsx'
 import SqlEditor, { getIdentifierAtCursor, stripQuotes } from './SqlEditor'
 import BookmarkToolbar from './BookmarkToolbar'
 import { getStoredAutocompletes, loadStoredAutocompletes } from './AutocompletesModal'
 import InsertScriptModal from './InsertScriptModal'
+import GridEditSqlModal from './GridEditSqlModal'
 import CsvExportModal from './CsvExportModal'
 import StructuredViewerModal from './StructuredViewerModal'
 import QueryHistoryModal, { titleFromSql } from './QueryHistoryModal'
 import TabContextMenu from './TabContextMenu'
 import NewTabContextMenu from './NewTabContextMenu'
-import { detectType } from '../utils/structured'
+import SelectableResultTable from './SelectableResultTable'
+import { formatSelectionLabel } from '../utils/gridSelection'
+import {
+  createEmptyPendingEdits,
+  setPendingEdit,
+  revertPendingCell,
+  revertPendingRow,
+  getPendingSummary,
+  buildApplyRequest,
+  applyCommittedUpdates,
+  buildEffectiveRows,
+} from '../utils/gridEditing'
 
 function makeTab(seq, overrides = {}) {
   return {
@@ -19,12 +31,15 @@ function makeTab(seq, overrides = {}) {
     sql: '',
     lastSql: '',
     result: null,
+    resultSeq: 0,
     error: '',
     running: false,
     savedPath: null,
     savedSql: '',
     showResults: false,
     activeResultTab: 'results',
+    autoEdit: false,
+    pendingGridEdits: 0,
     ...overrides,
     openedSql: overrides.openedSql ?? overrides.sql ?? '',
   }
@@ -147,7 +162,7 @@ export default function QueryWorkspace({
   onDirtyChangeRef.current = onDirtyChange
 
   useEffect(() => {
-    const hasDirty = tabs.some(t => isQueryTabDirty(t))
+    const hasDirty = tabs.some(t => isQueryTabDirty(t) || (t.pendingGridEdits || 0) > 0)
     onDirtyChangeRef.current?.(hasDirty)
   }, [tabs])
 
@@ -327,7 +342,7 @@ export default function QueryWorkspace({
     })()
   }, [visible])
 
-  // SQL pushed from elsewhere in the app (e.g. generated scripts) opens in a new tab.
+  // SQL pushed from elsewhere in the app (e.g. generated scripts or "Editar datos" from Tables) opens in a new tab.
   useEffect(() => {
     if (!incomingSql || incomingSql.nonce === lastNonce.current) return
     lastNonce.current = incomingSql.nonce
@@ -336,9 +351,15 @@ export default function QueryWorkspace({
       savedSql: '',
       ...(incomingSql.title ? { title: incomingSql.title } : {}),
       showResults: false,
+      autoEdit: Boolean(incomingSql.autoEdit),
     })
     setTabs(prev => [...prev, t])
     setActiveId(t.id)
+    if (incomingSql.autoRun) {
+      setTimeout(() => {
+        runQueryRef.current?.(t, incomingSql.text, { forceDiscardGridEdits: true })
+      }, 60)
+    }
   }, [incomingSql, createTab])
 
   // Tabs are kept per workspace database: restore the ones saved last time.
@@ -458,6 +479,46 @@ export default function QueryWorkspace({
   }, [tabs, activeId])
 
   const [tabToClose, setTabToClose] = useState(null)
+  const [pendingGridGuard, setPendingGridGuard] = useState(null) // { kind: 'rerun'|'close'|'clear', tab, selection }
+  const pendingGridMapRef = useRef({}) // { [tabId]: { [setIndex]: count } }
+
+  const handleTabPendingGridCount = useCallback((tabId, setIndex, count) => {
+    const byTab = (pendingGridMapRef.current[tabId] ||= {})
+    if ((byTab[setIndex] || 0) === count) return
+    byTab[setIndex] = count
+    const total = Object.values(byTab).reduce((acc, n) => acc + (n || 0), 0)
+    setTabs(prev => prev.map(t => (t.id === tabId && (t.pendingGridEdits || 0) !== total ? { ...t, pendingGridEdits: total } : t)))
+  }, [])
+
+  const clearTabPendingMap = useCallback((tabId) => {
+    delete pendingGridMapRef.current[tabId]
+  }, [])
+
+  const handleCommitResultSet = useCallback((tabId, setIndex, nextSet, statements, updatedRows, durationMs) => {
+    setTabs(prev => prev.map(t => {
+      if (t.id !== tabId || !t.result?.sets) return t
+      const nextSets = t.result.sets.map((s, i) => (i === setIndex ? nextSet : s))
+      const prevMsgs = Array.isArray(t.result.messages) ? t.result.messages : []
+      const logMsgs = [
+        ...(statements || []).map(sql => ({ kind: 'info', text: sql, number: 0, line: 0, proc: '' })),
+        {
+          kind: 'info',
+          text: `Edición en grilla: ${updatedRows} fila(s) actualizada(s) en ${durationMs} ms.`,
+          number: 0,
+          line: 0,
+          proc: '',
+        },
+      ]
+      return {
+        ...t,
+        result: {
+          ...t.result,
+          sets: nextSets,
+          messages: [...prevMsgs, ...logMsgs],
+        },
+      }
+    }))
+  }, [])
 
   const requestCloseTab = useCallback((id) => {
     const tab = tabs.find(t => t.id === id)
@@ -465,12 +526,17 @@ export default function QueryWorkspace({
     const currentTab = (tab.id === activeId && editorRef.current)
       ? { ...tab, sql: editorRef.current.state.doc.toString() }
       : tab
+    if ((currentTab.pendingGridEdits || 0) > 0) {
+      setPendingGridGuard({ kind: 'close', tab: currentTab })
+      return
+    }
     if (isQueryTabDirty(currentTab)) {
       setTabToClose(currentTab)
     } else {
+      clearTabPendingMap(id)
       doCloseTab(id)
     }
-  }, [tabs, activeId, doCloseTab])
+  }, [tabs, activeId, doCloseTab, clearTabPendingMap])
 
   const handleConfirmSaveAndClose = async () => {
     if (!tabToClose) return
@@ -491,13 +557,16 @@ export default function QueryWorkspace({
   }
 
   useEffect(() => {
-    if (!tabToClose) return
+    if (!tabToClose && !pendingGridGuard) return
     const handleKey = (e) => {
-      if (e.key === 'Escape') setTabToClose(null)
+      if (e.key === 'Escape') {
+        setTabToClose(null)
+        setPendingGridGuard(null)
+      }
     }
     window.addEventListener('keydown', handleKey)
     return () => window.removeEventListener('keydown', handleKey)
-  }, [tabToClose])
+  }, [tabToClose, pendingGridGuard])
 
   const reopenClosed = (c) => {
     const t = createTab({ title: c.title, sql: c.sql, savedPath: c.savedPath || null, savedSql: c.sql })
@@ -508,32 +577,54 @@ export default function QueryWorkspace({
   }
 
   // Runs the selected text when there is a selection, otherwise the whole editor.
-  const runQuery = useCallback(async (tab, selection) => {
+  const runQuery = useCallback(async (tab, selection, opts = {}) => {
     if (!tab || tab.running) return
-    const text = (selection ?? tab.sql)
+    const latestTab = tabsRef.current?.find(t => t.id === tab.id) || tab
+    if (!opts.forceDiscardGridEdits && (latestTab.pendingGridEdits || 0) > 0) {
+      setPendingGridGuard({ kind: 'rerun', tab: latestTab, selection })
+      return
+    }
+    const text = (selection ?? latestTab.sql)
     if (!text.trim()) return
-    patchTab(tab.id, { running: true, error: '', result: null, lastSql: text, showResults: true })
+    const nextSeq = (latestTab.resultSeq || 0) + 1
+    clearTabPendingMap(latestTab.id)
+    patchTab(latestTab.id, {
+      running: true,
+      error: '',
+      result: null,
+      resultSeq: nextSeq,
+      pendingGridEdits: 0,
+      lastSql: text,
+      showResults: true,
+    })
     try {
       const api = await go()
       // A query with its own TOP/LIMIT/FETCH is left alone; everything else gets the cap.
       const cap = EXPLICIT_LIMIT.test(text) ? 0 : maxRows
       const result = await api.ExecuteQuery(workspaceId, text, cap)
       const hasSets = result?.sets && result.sets.length > 0
-      patchTab(tab.id, {
+      const wantedAutoEdit = Boolean(latestTab.autoEdit)
+      patchTab(latestTab.id, {
         result,
         running: false,
         showResults: true,
         activeResultTab: hasSets ? 'results' : 'messages',
+        autoEdit: wantedAutoEdit && hasSets && Boolean(result.sets[0]?.editMeta?.editable),
       })
+      if (wantedAutoEdit && hasSets && !result.sets[0]?.editMeta?.editable) {
+        const reason = result.sets[0]?.editMeta?.reason || 'La tabla no cumple los requisitos para edición directa.'
+        showCopyToast(reason, 4200)
+      }
     } catch (e) {
-      patchTab(tab.id, {
+      patchTab(latestTab.id, {
         error: e.toString(),
         running: false,
         showResults: true,
         activeResultTab: 'messages',
+        autoEdit: false,
       })
     }
-  }, [workspaceId, patchTab, maxRows])
+  }, [workspaceId, patchTab, maxRows, clearTabPendingMap])
 
   const currentSelection = () => {
     const view = editorRef.current
@@ -549,10 +640,34 @@ export default function QueryWorkspace({
     } catch { /* ignore */ }
   }
 
-  const clearEditor = (tab) => {
+  const clearEditor = (tab, force = false) => {
+    if (!force && (tab.pendingGridEdits || 0) > 0) {
+      setPendingGridGuard({ kind: 'clear', tab })
+      return
+    }
     const view = editorRef.current
     if (view) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '' } })
-    patchTab(tab.id, { sql: '', lastSql: '', result: null, error: '', showResults: false })
+    clearTabPendingMap(tab.id)
+    patchTab(tab.id, { sql: '', lastSql: '', result: null, error: '', showResults: false, pendingGridEdits: 0, autoEdit: false })
+  }
+
+  const handleConfirmDiscardPendingGrid = () => {
+    const guard = pendingGridGuard
+    if (!guard) return
+    setPendingGridGuard(null)
+    clearTabPendingMap(guard.tab.id)
+    patchTab(guard.tab.id, { pendingGridEdits: 0 })
+    if (guard.kind === 'rerun') {
+      runQuery(guard.tab, guard.selection, { forceDiscardGridEdits: true })
+    } else if (guard.kind === 'clear') {
+      clearEditor(guard.tab, true)
+    } else if (guard.kind === 'close') {
+      if (isQueryTabDirty(guard.tab)) {
+        setTabToClose(guard.tab)
+      } else {
+        doCloseTab(guard.tab.id)
+      }
+    }
   }
 
   // Opens an existing .sql file from disk and loads it into a new tab
@@ -679,15 +794,27 @@ export default function QueryWorkspace({
   onOpenTableScriptsRef.current = onOpenTableScripts
 
   const [copyToast, setCopyToast] = useState('')
+  const copyToastTimerRef = useRef(null)
   const [editorError, setEditorError] = useState('')
 
-  const openQueryInNewTab = useCallback((sqlText, tabTitle, autoRun = false) => {
-    const t = createTab({ sql: sqlText, title: tabTitle || 'Consulta', savedSql: '', showResults: false })
+  const showCopyToast = useCallback((msg, durationMs = 1800) => {
+    if (!msg) return
+    setCopyToast(msg)
+    if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current)
+    copyToastTimerRef.current = setTimeout(() => setCopyToast(''), durationMs)
+  }, [])
+
+  useEffect(() => () => {
+    if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current)
+  }, [])
+
+  const openQueryInNewTab = useCallback((sqlText, tabTitle, autoRun = false, extra = {}) => {
+    const t = createTab({ sql: sqlText, title: tabTitle || 'Consulta', savedSql: '', showResults: false, ...extra })
     setTabs(prev => [...prev, t])
     setActiveId(t.id)
     if (autoRun) {
       setTimeout(() => {
-        runQueryRef.current?.(t, sqlText)
+        runQueryRef.current?.(t, sqlText, { forceDiscardGridEdits: true })
       }, 60)
     }
   }, [createTab])
@@ -702,6 +829,15 @@ export default function QueryWorkspace({
       sqlText = `SELECT * FROM ${clean} LIMIT 100;`
     }
     openQueryInNewTab(sqlText, `TOP 100 ${clean}`, true)
+  }, [dbType, openQueryInNewTab])
+
+  const handleEditTableData = useCallback((target) => {
+    if (!target) return
+    const clean = stripQuotes(target)
+    const sqlText = dbType === 'SQL_SERVER'
+      ? `SELECT TOP 100 *\nFROM ${clean};`
+      : `SELECT *\nFROM ${clean}\nLIMIT 100;`
+    openQueryInNewTab(sqlText, `Editar ${clean}`, true, { autoEdit: true })
   }, [dbType, openQueryInNewTab])
 
   const handleGenerateScript = useCallback(async (target, scriptId) => {
@@ -756,8 +892,8 @@ export default function QueryWorkspace({
     if (!visible) return
 
     const handleKeyDown = (e) => {
+      const wasHandledByEditor = e.defaultPrevented || editorRef.current?.hasFocus
       if (e.key === 'F5') {
-        const wasHandledByEditor = e.defaultPrevented || editorRef.current?.hasFocus
         e.preventDefault()
         const cur = activeRef.current
         if (!wasHandledByEditor && cur && !cur.running && cur.sql?.trim()) {
@@ -790,6 +926,7 @@ export default function QueryWorkspace({
           if (target) onOpenTableRelationsRef.current?.(target)
         }
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+        if (e.defaultPrevented || resultsContainerRef.current?.contains(document.activeElement)) return
         e.preventDefault()
         if (!wasHandledByEditor) {
           const target = getTargetIdentifier()
@@ -995,6 +1132,7 @@ export default function QueryWorkspace({
                 onRun={selection => runQuery(active, selection)}
                 onAltF1={table => onOpenTableDefinition?.(table)}
                 onSelectTop100={handleSelectTop100}
+                onEditTableData={handleEditTableData}
                 onOpenRelations={table => onOpenTableRelations?.(table)}
                 onOpenScripts={table => onOpenTableScripts?.(table)}
                 onGenerateScript={handleGenerateScript}
@@ -1008,6 +1146,10 @@ export default function QueryWorkspace({
           <div ref={resultsContainerRef} className={clsx('flex-1 overflow-hidden px-3 pb-3 pt-1', !showResults && 'hidden')}>
             <ResultArea
               tab={active}
+              workspaceId={workspaceId}
+              dbType={dbType}
+              editorTheme={editorTheme}
+              fontFamily={fontFamily}
               fontSize={resultsFontSize}
               changeResultsFontSize={changeResultsFontSize}
               resetResultsFontSize={resetResultsFontSize}
@@ -1015,6 +1157,15 @@ export default function QueryWorkspace({
               onInsertScript={set => setInsertTarget({ set, sql: active.lastSql || active.sql })}
               onExportCsv={setCsvTarget}
               onOpenCell={setViewer}
+              onOpenInQuery={onOpenInQuery}
+              onCopyFeedback={showCopyToast}
+              onConsumeAutoEdit={() => patchTab(active.id, { autoEdit: false })}
+              onCommitResultSet={(setIndex, nextSet, statements, updatedRows, durationMs) =>
+                handleCommitResultSet(active.id, setIndex, nextSet, statements, updatedRows, durationMs)
+              }
+              onPendingEditsCountChange={(setIndex, count) =>
+                handleTabPendingGridCount(active.id, setIndex, count)
+              }
             />
           </div>
         </>
@@ -1084,9 +1235,49 @@ export default function QueryWorkspace({
 
       {/* Copy Toast feedback */}
       {copyToast && (
-        <div className="fixed bottom-4 right-4 z-50 bg-[#18191a] border border-brand/70 text-white text-xs px-3 py-1.5 rounded-lg shadow-xl flex items-center gap-2 pointer-events-none transition-all">
+        <div className="fixed bottom-4 right-4 z-50 bg-[#18191a] border border-brand-accent/70 text-white text-xs px-3 py-1.5 rounded-lg shadow-xl flex items-center gap-2 pointer-events-none transition-all">
           <Check className="w-3.5 h-3.5 text-emerald-400" />
           <span>{copyToast}</span>
+        </div>
+      )}
+
+      {/* Confirm discard pending grid edits before re-running / clearing / closing tab */}
+      {pendingGridGuard && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-fade-in">
+          <div className="glass rounded-2xl w-[460px] max-w-[95vw] overflow-hidden shadow-2xl shadow-black/60 animate-slide-up border border-surface-600">
+            <div className="flex items-center gap-3 px-6 py-4 border-b border-surface-600">
+              <div className="p-2 rounded-lg bg-amber-500/20 border border-amber-500/30">
+                <AlertCircle className="w-5 h-5 text-amber-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2 className="text-sm font-semibold text-white">Cambios pendientes en la grilla</h2>
+                <p className="text-xs text-slate-400 mt-0.5 truncate" title={pendingGridGuard.tab.title}>
+                  {pendingGridGuard.tab.title} · {pendingGridGuard.tab.pendingGridEdits} celda(s) sin guardar
+                </p>
+              </div>
+            </div>
+            <div className="px-6 py-4">
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Tienes modificaciones pendientes en la grilla que aún no se han guardado en la base de datos. Si continúas, esos cambios se descartarán.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 px-6 py-3 border-t border-surface-600 bg-surface-900/40">
+              <button
+                type="button"
+                onClick={() => setPendingGridGuard(null)}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Volver a la grilla
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDiscardPendingGrid}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-400 hover:text-white hover:bg-red-500/20 border border-red-500/30 transition-colors"
+              >
+                Descartar y continuar
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1144,6 +1335,10 @@ export default function QueryWorkspace({
 
 export function ResultArea({
   tab,
+  workspaceId = '1',
+  dbType = 'SQL_SERVER',
+  editorTheme = 'one-dark',
+  fontFamily = 'Consolas',
   fontSize,
   changeResultsFontSize,
   resetResultsFontSize,
@@ -1151,6 +1346,11 @@ export function ResultArea({
   onInsertScript,
   onExportCsv,
   onOpenCell,
+  onOpenInQuery,
+  onCopyFeedback,
+  onConsumeAutoEdit,
+  onCommitResultSet,
+  onPendingEditsCountChange,
 }) {
   const [copiedMessages, setCopiedMessages] = useState(false)
 
@@ -1314,14 +1514,25 @@ export function ResultArea({
             <div className="flex flex-col h-full gap-2 overflow-auto">
               {sets.map((set, i) => (
                 <ResultGrid
-                  key={i}
+                  key={`${tab.id || 'tab'}-${i}`}
+                  datasetKey={`${tab.id || 'tab'}:${tab.resultSeq || 0}:${i}`}
+                  workspaceId={workspaceId}
+                  dbType={dbType}
+                  editorTheme={editorTheme}
+                  fontFamily={fontFamily}
                   set={set}
                   index={i}
                   total={sets.length}
                   fontSize={fontSize}
+                  autoEdit={Boolean(tab.autoEdit) && i === 0}
+                  onConsumeAutoEdit={onConsumeAutoEdit}
                   onInsertScript={onInsertScript}
                   onExportCsv={onExportCsv}
                   onOpenCell={onOpenCell}
+                  onOpenInQuery={onOpenInQuery}
+                  onCopyFeedback={onCopyFeedback}
+                  onCommitResultSet={onCommitResultSet}
+                  onPendingEditsCountChange={onPendingEditsCountChange}
                 />
               ))}
             </div>
@@ -1385,57 +1596,82 @@ export function ResultArea({
   )
 }
 
-// A JSON / XML cell shows only its beginning on one line; the whole value opens in the viewer.
-const SUMMARY_CHARS = 100
-function summarize(value) {
-  const oneLine = value.slice(0, SUMMARY_CHARS * 2).replace(/\s+/g, ' ').trim()
-  return oneLine.length > SUMMARY_CHARS || value.length > SUMMARY_CHARS * 2 ? `${oneLine.slice(0, SUMMARY_CHARS)}…` : oneLine
-}
-
-// Plain values are cut to a fixed width so one long value (a hex signature, a text blob)
-// does not widen its whole column; the full value stays in the tooltip and is what gets copied.
-const MAX_CELL_CHARS = 60
-const TOOLTIP_CHARS = 600
-function clip(value) {
-  return value.length > MAX_CELL_CHARS ? `${value.slice(0, MAX_CELL_CHARS)}…` : value
-}
-
-const cellText = (v) => (v === null || v === undefined ? '' : String(v))
 const MIN_GRID_HEIGHT = 80
+const EMPTY_LIST = Object.freeze([])
 
-function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, onOpenCell }) {
-  const { columns = [], rows = [], types = [] } = set
+function ResultGrid({
+  datasetKey,
+  workspaceId = '1',
+  dbType = 'SQL_SERVER',
+  editorTheme = 'one-dark',
+  fontFamily = 'Consolas',
+  set,
+  index,
+  total,
+  fontSize,
+  autoEdit = false,
+  onConsumeAutoEdit,
+  onInsertScript,
+  onExportCsv,
+  onOpenCell,
+  onOpenInQuery,
+  onCopyFeedback,
+  onCommitResultSet,
+  onPendingEditsCountChange,
+}) {
+  const columns = set.columns || EMPTY_LIST
+  const rows = set.rows || EMPTY_LIST
+  const types = set.types || EMPTY_LIST
+  const editMeta = set.editMeta || null
+  const canEdit = Boolean(editMeta?.editable && rows.length > 0)
+
   const [height, setHeight] = useState(null) // null = automatic (up to 45% of the window)
-  const [sel, setSel] = useState(null) // { r, c } selected cell
-  const [menu, setMenu] = useState(null) // { x, y, r, c }
+  const [selSummary, setSelSummary] = useState(null)
+  const [editMode, setEditMode] = useState(() => Boolean(autoEdit && editMeta?.editable))
+  const [pendingEdits, setPendingEdits] = useState(() => createEmptyPendingEdits())
+  const [savingEdits, setSavingEdits] = useState(false)
+  const [editError, setEditError] = useState('')
+  const [errorRow, setErrorRow] = useState(-1)
+  const [sqlPreviewReq, setSqlPreviewReq] = useState(null)
+  const [confirmExitEdit, setConfirmExitEdit] = useState(false)
+
   const boxRef = useRef(null)
+  const tableRef = useRef(null)
+  const gridId = useId()
 
+  const pendingSummary = useMemo(() => getPendingSummary(pendingEdits), [pendingEdits])
+
+  // Reset edit session state whenever a new query execution arrives.
   useEffect(() => {
-    if (!menu) return
-    const close = () => setMenu(null)
-    const onKey = (e) => { if (e.key === 'Escape') close() }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('blur', close)
-    return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('blur', close)
+    const startEditing = Boolean(autoEdit && editMeta?.editable)
+    setEditMode(startEditing)
+    setPendingEdits(createEmptyPendingEdits())
+    setSavingEdits(false)
+    setEditError('')
+    setErrorRow(-1)
+    setSqlPreviewReq(null)
+    setConfirmExitEdit(false)
+    if (startEditing) {
+      onConsumeAutoEdit?.()
     }
-  }, [menu])
+  }, [datasetKey])
 
-  const copy = (text) => { try { navigator.clipboard?.writeText(text) } catch { /* clipboard unavailable */ } }
-  const copyCell = (r, c) => copy(cellText(rows[r]?.[c]))
-  const copyRow = (r) => copy(rows[r].map(cellText).join('\t'))
-  const copyColumn = (c, withHeader) => copy([...(withHeader ? [columns[c]] : []), ...rows.map(row => cellText(row[c]))].join('\n'))
-  const copyAll = () => copy([columns.join('\t'), ...rows.map(row => row.map(cellText).join('\t'))].join('\n'))
-
-  const onKeyDown = (e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C') && !window.getSelection()?.toString() && sel) {
-      e.preventDefault()
-      copyCell(sel.r, sel.c)
+  // If autoEdit activates after mount on the same datasetKey, turn on editMode.
+  useEffect(() => {
+    if (autoEdit && editMeta?.editable && !editMode) {
+      setEditMode(true)
+      onConsumeAutoEdit?.()
     }
-  }
+  }, [autoEdit, editMeta?.editable, editMode, onConsumeAutoEdit])
+
+  // Keep parent tab informed of pending grid edit count for close/re-run guards.
+  useEffect(() => {
+    onPendingEditsCountChange?.(index, pendingSummary.cellCount)
+  }, [index, pendingSummary.cellCount, onPendingEditsCountChange])
+
+  useEffect(() => () => {
+    onPendingEditsCountChange?.(index, 0)
+  }, [index, onPendingEditsCountChange])
 
   // Drag the bottom edge to resize this result set, like Management Studio.
   const startResize = (e) => {
@@ -1453,15 +1689,166 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
     window.addEventListener('pointerup', up)
   }
 
+  const handleCellChange = useCallback((r, c, nextVal) => {
+    const origVal = rows[r]?.[c] ?? null
+    setPendingEdits(prev => setPendingEdit(prev, r, c, origVal, nextVal))
+    setEditError('')
+    setErrorRow(prev => (prev === r ? -1 : prev))
+  }, [rows])
+
+  const handleRevertCell = useCallback((r, c) => {
+    setPendingEdits(prev => revertPendingCell(prev, r, c))
+    setEditError('')
+    setErrorRow(prev => (prev === r ? -1 : prev))
+  }, [])
+
+  const handleRevertRow = useCallback((r) => {
+    setPendingEdits(prev => revertPendingRow(prev, r))
+    setEditError('')
+    setErrorRow(prev => (prev === r ? -1 : prev))
+  }, [])
+
+  const handleDiscardAll = useCallback(() => {
+    setPendingEdits(createEmptyPendingEdits())
+    setEditError('')
+    setErrorRow(-1)
+    setSqlPreviewReq(null)
+  }, [])
+
+  const handleToggleEditMode = () => {
+    if (!editMode) {
+      if (!canEdit) return
+      setEditMode(true)
+      setEditError('')
+      setErrorRow(-1)
+      return
+    }
+    if (pendingSummary.cellCount > 0) {
+      setConfirmExitEdit(true)
+      return
+    }
+    setEditMode(false)
+    setEditError('')
+    setErrorRow(-1)
+  }
+
+  const handleOpenSqlPreview = () => {
+    if (pendingSummary.cellCount === 0) return
+    try {
+      const req = buildApplyRequest(editMeta, rows, pendingEdits)
+      setSqlPreviewReq(req)
+    } catch (e) {
+      setEditError(e?.message || String(e))
+    }
+  }
+
+  const handleSaveChanges = async () => {
+    if (savingEdits || pendingSummary.cellCount === 0) return
+    let req
+    try {
+      req = buildApplyRequest(editMeta, rows, pendingEdits)
+    } catch (e) {
+      setEditError(e?.message || String(e))
+      return
+    }
+
+    setSavingEdits(true)
+    setEditError('')
+    setErrorRow(-1)
+    try {
+      const api = await go()
+      const resp = await api.ApplyGridEdits(workspaceId, req)
+      if (!resp?.applied) {
+        setEditError(resp?.error || 'No se pudieron guardar los cambios.')
+        setErrorRow(typeof resp?.errorRow === 'number' ? resp.errorRow : -1)
+        return
+      }
+      const nextSet = applyCommittedUpdates(set, pendingEdits, resp.refreshed || [])
+      onCommitResultSet?.(index, nextSet, resp.statements || [], resp.updatedRows || req.rows.length, resp.durationMs || 0)
+      setPendingEdits(createEmptyPendingEdits())
+      setEditError('')
+      setErrorRow(-1)
+      onCopyFeedback?.(
+        `Guardado: ${resp.updatedRows} fila${resp.updatedRows === 1 ? '' : 's'} actualizada${resp.updatedRows === 1 ? '' : 's'} (${resp.durationMs} ms)`,
+        2600
+      )
+    } catch (e) {
+      setEditError(e?.toString?.() || String(e))
+    } finally {
+      setSavingEdits(false)
+    }
+  }
+
+  const selLabel = selSummary?.cellCount > 0 ? formatSelectionLabel(selSummary) : ''
+  const targetLabel = editMeta?.schema ? `${editMeta.schema}.${editMeta.table}` : (editMeta?.table || '')
+  const keyBadgeLabel = editMeta?.keyColumns?.length
+    ? `${editMeta.keyKind === 'UNIQUE_INDEX' ? 'UNIQUE' : 'PK'}: ${editMeta.keyColumns.join(', ')}`
+    : ''
+  const editButtonTooltip = editMode
+    ? 'Salir del modo edición'
+    : canEdit
+    ? `Activar edición en grilla (${targetLabel}${keyBadgeLabel ? ` · ${keyBadgeLabel}` : ''})`
+    : (editMeta?.reason || (rows.length === 0 ? 'No hay filas para editar.' : 'Solo disponible para SELECT de una sola tabla con llave primaria o índice único.'))
+
+  const effectiveSetForExport = useMemo(
+    () => (pendingSummary.cellCount > 0 ? { ...set, rows: buildEffectiveRows(rows, pendingEdits) } : set),
+    [set, rows, pendingEdits, pendingSummary.cellCount]
+  )
+
   return (
     <div className="flex flex-col flex-shrink-0">
-      <div className="flex items-center gap-2 mb-1">
+      <div className="flex items-center gap-2 mb-1 flex-wrap">
         {total > 1 && (
           <span className="text-[10px] text-slate-500">Resultado {index + 1} · {rows.length} fila(s)</span>
         )}
+        {selLabel && (
+          <span className="text-[11px] px-2 py-0.5 rounded-md bg-brand-dark/35 border border-brand-accent/50 text-brand-light font-medium select-none">
+            {selLabel}
+          </span>
+        )}
+        {editMeta && !editMeta.editable && editMeta.missingKeyColumns?.length > 0 && (
+          <span
+            className="text-[11px] px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300/90 select-none"
+            title={editMeta.reason}
+          >
+            Incluye PK ({editMeta.missingKeyColumns.join(', ')}) para editar
+          </span>
+        )}
         <div className="flex-1" />
+        {selSummary?.cellCount > 0 && (
+          <button
+            type="button"
+            data-grid-keep-selection={gridId}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
+            className="btn-secondary text-[11px] py-1 px-2 text-brand-light border-brand-accent/50"
+            title="Copiar celdas o filas seleccionadas (Ctrl+C · Ctrl+Shift+C con encabezados)"
+          >
+            <Copy className="w-3 h-3" />
+            Copiar selección
+          </button>
+        )}
+        {editMeta && (
+          <button
+            type="button"
+            onClick={handleToggleEditMode}
+            disabled={!editMode && !canEdit}
+            className={clsx(
+              'text-[11px] py-1 px-2.5 rounded-lg font-medium inline-flex items-center gap-1.5 border transition-colors select-none',
+              editMode
+                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30'
+                : canEdit
+                ? 'btn-secondary hover:border-amber-400/50 hover:text-amber-200'
+                : 'bg-surface-800/50 border-surface-700/70 text-slate-500 opacity-55 cursor-not-allowed'
+            )}
+            title={editButtonTooltip}
+          >
+            <Pencil className="w-3 h-3" />
+            {editMode ? 'Editando' : 'Editar'}
+          </button>
+        )}
         <button
-          onClick={() => onInsertScript?.(set)}
+          onClick={() => onInsertScript?.(effectiveSetForExport)}
           disabled={rows.length === 0}
           className="btn-secondary text-[11px] py-1 px-2"
           title="Generar un script INSERT con las filas de este resultado"
@@ -1470,7 +1857,7 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
           Script As Insert
         </button>
         <button
-          onClick={() => onExportCsv?.(set)}
+          onClick={() => onExportCsv?.(effectiveSetForExport)}
           disabled={rows.length === 0 || !onExportCsv}
           className="btn-secondary text-[11px] py-1 px-2"
           title="Exportar las filas de este resultado a CSV"
@@ -1479,124 +1866,182 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
           Exportar CSV
         </button>
       </div>
+
+      {/* Edit Mode Toolbar */}
+      {editMode && editMeta?.editable && (
+        <div
+          data-grid-keep-selection={gridId}
+          className="flex flex-wrap items-center gap-2 px-3 py-1.5 mb-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs"
+        >
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-amber-200">
+            <Pencil className="w-3 h-3 text-amber-400" />
+            {targetLabel}
+          </span>
+          {keyBadgeLabel && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-900/70 border border-amber-500/30 font-mono text-[10px] text-amber-300">
+              <KeyRound className="w-2.5 h-2.5" />
+              {keyBadgeLabel}
+            </span>
+          )}
+          <span className="text-[10px] text-slate-400 hidden lg:inline">
+            Doble clic / F2 edita · Vacío = NULL · &apos;&apos; = vacío · Esc cancela
+          </span>
+          <div className="flex-1" />
+          {pendingSummary.cellCount > 0 ? (
+            <>
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-200">
+                {pendingSummary.cellCount} cambio{pendingSummary.cellCount === 1 ? '' : 's'} ({pendingSummary.rowCount} fila{pendingSummary.rowCount === 1 ? '' : 's'})
+              </span>
+              <button
+                type="button"
+                onClick={handleOpenSqlPreview}
+                disabled={savingEdits}
+                className="btn-secondary text-[11px] py-1 px-2"
+                title="Previsualizar las sentencias UPDATE antes de aplicarlas"
+              >
+                <Eye className="w-3 h-3 text-sky-300" />
+                Ver SQL
+              </button>
+              <button
+                type="button"
+                onClick={handleDiscardAll}
+                disabled={savingEdits}
+                className="btn-secondary text-[11px] py-1 px-2 text-slate-300 hover:text-red-300"
+                title="Descartar todas las modificaciones pendientes en esta grilla"
+              >
+                <Undo2 className="w-3 h-3" />
+                Descartar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveChanges}
+                disabled={savingEdits}
+                className="btn-primary text-[11px] py-1 px-2.5"
+                title="Aplicar todos los cambios en una única transacción (COMMIT / ROLLBACK atómico)"
+              >
+                {savingEdits ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                {savingEdits ? 'Guardando…' : 'Guardar cambios'}
+              </button>
+            </>
+          ) : (
+            <span className="text-[11px] text-slate-400 italic">Sin cambios pendientes</span>
+          )}
+        </div>
+      )}
+
+      {/* Edit error alert */}
+      {editError && (
+        <div className="flex items-start gap-2 px-3 py-2 mb-1.5 rounded-lg bg-red-500/12 border border-red-500/40 text-red-300 text-xs">
+          <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-red-400" />
+          <div className="flex-1 whitespace-pre-wrap font-mono text-[11px]">{editError}</div>
+          <button
+            type="button"
+            onClick={() => { setEditError(''); setErrorRow(-1) }}
+            className="text-red-400/70 hover:text-red-200 p-0.5"
+            title="Cerrar aviso"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {set.truncated && (
         <div className="text-[11px] text-amber-400 mb-1">
           Mostrando solo las primeras {rows.length} filas; hay más. Sube el límite o acota la consulta.
         </div>
       )}
-      <div
-        ref={boxRef}
-        tabIndex={0}
-        onKeyDown={onKeyDown}
-        className="overflow-auto rounded-t-xl border border-surface-600 outline-none select-text"
-        style={height ? { height } : { maxHeight: '45vh' }}
-      >
-        <table className="border-collapse min-w-full" style={{ fontSize: `${fontSize || 12}px` }}>
-          <thead className="sticky top-0 z-10">
-            <tr style={{ background: '#111B2C' }}>
-              <th className="px-2 py-1.5 text-right text-slate-600 font-normal border-r border-surface-700/60 w-10">#</th>
-              {columns.map((c, i) => {
-                const isLast = i === columns.length - 1
-                return (
-                  <th
-                    key={i}
-                    className={clsx(
-                      'px-3 py-1.5 text-left font-medium text-slate-300 whitespace-nowrap',
-                      isLast ? 'w-full border-r-0' : 'border-r border-surface-700/60'
-                    )}
-                  >
-                    {c}
-                  </th>
-                )
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 ? (
-              <tr>
-                <td colSpan={columns.length + 1} className="text-center py-6 text-slate-500">
-                  Sin filas.
-                </td>
-              </tr>
-            ) : rows.map((row, r) => (
-              <tr key={r} className={r % 2 === 0 ? 'hover:bg-surface-700/30' : 'bg-surface-800/30 hover:bg-surface-700/30'}>
-                <td className="px-2 py-1 text-right text-slate-600 font-mono border-r border-surface-700/60">{r + 1}</td>
-                {row.map((cell, c) => {
-                  const isLast = c === columns.length - 1
-                  // JSON / XML values open in a viewer when clicked.
-                  const structured = onOpenCell ? detectType(cell, types[c]) : null
-                  return (
-                    <td
-                      key={c}
-                      className={clsx(
-                        'px-3 py-1 font-mono whitespace-nowrap align-top',
-                        isLast ? 'border-r-0' : 'border-r border-surface-700/60',
-                        sel && sel.r === r && sel.c === c ? 'outline outline-1 -outline-offset-1 outline-brand-light bg-brand-dark/30 ' : '',
-                        structured ? 'max-w-[320px] overflow-hidden text-ellipsis text-sky-300 cursor-pointer hover:bg-sky-500/10 underline decoration-dotted underline-offset-2' : 'text-slate-200'
-                      )}
-                      title={structured
-                        ? `Clic para ver como ${structured.toUpperCase()}`
-                        : typeof cell === 'string' && cell.length > MAX_CELL_CHARS
-                        ? `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
-                        : undefined}
-                      onClick={() => {
-                        setSel({ r, c })
-                        if (!structured) return
-                        if (window.getSelection()?.toString()) return // the user is selecting text, not opening
-                        onOpenCell({ value: cell, hint: structured, subtitle: `${columns[c]} · fila ${r + 1}` })
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        setSel({ r, c })
-                        setMenu({ x: e.clientX, y: e.clientY, r, c })
-                      }}
-                    >
-                      {cell === null
-                        ? <span className="text-slate-600 italic">NULL</span>
-                        : cell === ''
-                        ? <span className="text-slate-600">(vacío)</span>
-                        : structured
-                        ? summarize(cell)
-                        : typeof cell === 'string'
-                        ? clip(cell)
-                        : cell}
-                    </td>
-                  )
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <SelectableResultTable
+        ref={tableRef}
+        scrollRef={boxRef}
+        gridId={gridId}
+        datasetKey={datasetKey}
+        columns={columns}
+        rows={rows}
+        types={types}
+        fontSize={fontSize || 12}
+        height={height}
+        maxHeight="45vh"
+        clipValues
+        editMode={editMode}
+        editMeta={editMeta}
+        pendingEdits={pendingEdits}
+        errorRow={errorRow}
+        onCellChange={handleCellChange}
+        onRevertCell={handleRevertCell}
+        onRevertRow={handleRevertRow}
+        onEditNotice={(msg) => onCopyFeedback?.(msg, 2800)}
+        onOpenCell={onOpenCell}
+        onCopyFeedback={onCopyFeedback}
+        onSelectionChange={setSelSummary}
+        containerClassName="overflow-auto rounded-t-xl border border-surface-600 outline-none"
+        rowNumberWidthClass="w-10"
+        emptyText="Sin filas."
+      />
       <div
         onPointerDown={startResize}
         onDoubleClick={() => setHeight(null)}
         className="h-2 flex-shrink-0 cursor-row-resize rounded-b-xl border border-t-0 border-surface-600 bg-surface-800/60 hover:bg-brand-dark/50 transition-colors"
         title="Arrastra para cambiar el alto · doble clic para restablecer"
       />
-      {menu && (
-        <div
-          className="fixed z-50 min-w-[190px] rounded-lg border border-surface-600/90 py-1 text-xs shadow-2xl select-none"
-          style={{ top: menu.y, left: menu.x, background: '#18191a' }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          {[
-            ['Copiar celda', () => copyCell(menu.r, menu.c)],
-            ['Copiar fila', () => copyRow(menu.r)],
-            ['Copiar columna', () => copyColumn(menu.c, false)],
-            ['Copiar columna con encabezado', () => copyColumn(menu.c, true)],
-            ['Copiar todo con encabezados', copyAll],
-          ].map(([label, fn]) => (
-            <button
-              key={label}
-              type="button"
-              onClick={() => { fn(); setMenu(null) }}
-              className="w-full px-3 py-1.5 text-left text-slate-200 hover:text-white hover:bg-brand-dark/40"
-            >
-              {label}
-            </button>
-          ))}
+
+      {/* SQL preview modal before commit */}
+      {sqlPreviewReq && (
+        <GridEditSqlModal
+          workspaceId={workspaceId}
+          request={sqlPreviewReq}
+          dbType={dbType}
+          editorTheme={editorTheme}
+          fontFamily={fontFamily}
+          fontSize={fontSize || 12}
+          summary={pendingSummary}
+          saving={savingEdits}
+          onClose={() => setSqlPreviewReq(null)}
+          onOpenInQuery={onOpenInQuery}
+          onConfirmSave={handleSaveChanges}
+        />
+      )}
+
+      {/* Confirm exiting edit mode with unsaved changes */}
+      {confirmExitEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-fade-in">
+          <div className="glass rounded-2xl w-[430px] max-w-[95vw] overflow-hidden shadow-2xl shadow-black/60 animate-slide-up border border-surface-600">
+            <div className="flex items-center gap-3 px-6 py-4 border-b border-surface-600">
+              <div className="p-2 rounded-lg bg-amber-500/20 border border-amber-500/30">
+                <AlertCircle className="w-5 h-5 text-amber-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2 className="text-sm font-semibold text-white">¿Salir del modo edición?</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Tienes {pendingSummary.cellCount} cambio(s) sin guardar en {targetLabel}.
+                </p>
+              </div>
+            </div>
+            <div className="px-6 py-4">
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Si sales del modo edición ahora, las modificaciones pendientes en la grilla se descartarán.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 px-6 py-3 border-t border-surface-600 bg-surface-900/40">
+              <button
+                type="button"
+                onClick={() => setConfirmExitEdit(false)}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Seguir editando
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmExitEdit(false)
+                  handleDiscardAll()
+                  setEditMode(false)
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-400 hover:text-white hover:bg-red-500/20 border border-red-500/30 transition-colors"
+              >
+                Descartar y salir
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
