@@ -10,6 +10,7 @@ const server = await createServer({
 })
 after(() => server.close())
 const { ResultArea } = await server.ssrLoadModule('/src/components/QueryWorkspace.jsx')
+const { default: ScriptResultPanel } = await server.ssrLoadModule('/src/components/ScriptResultPanel.jsx')
 const { default: BookmarkToolbar } = await server.ssrLoadModule('/src/components/BookmarkToolbar.jsx')
 
 test('shows bookmark controls only for procedure scripts', () => {
@@ -63,4 +64,34 @@ test('keeps PRINT output visible', () => {
 
 test('renders SQL execution errors without a response', () => {
   assert.match(renderResult(null, 'messages', 'Invalid object name'), /Invalid object name/)
+})
+
+test('renders selectable grid coordinates in QueryWorkspace and ScriptResultPanel', () => {
+  const queryHtml = renderResult({
+    sets: [{ columns: ['id', 'name'], types: ['INT', 'VARCHAR'], rows: [['1', 'Alpha'], ['2', 'Beta']], truncated: false }],
+    messages: [],
+    message: '1 conjunto(s) de resultados, 2 fila(s).',
+    durationMs: 2,
+    rowCount: 2,
+  })
+  assert.match(queryHtml, /data-grid-row="0"/)
+  assert.match(queryHtml, /data-grid-col="1"/)
+  assert.match(queryHtml, />Alpha<\/td>/)
+
+  const scriptHtml = renderToStaticMarkup(createElement(ScriptResultPanel, {
+    script: { fileName: 'test.sql' },
+    result: {
+      success: true,
+      durationMs: 3,
+      response: {
+        message: 'OK',
+        rowCount: 1,
+        sets: [{ columns: ['code'], rows: [['OK-1']] }],
+      },
+    },
+    isRunning: false,
+  }))
+  assert.match(scriptHtml, /data-grid-row="0"/)
+  assert.match(scriptHtml, /data-grid-col="0"/)
+  assert.match(scriptHtml, />OK-1<\/td>/)
 })

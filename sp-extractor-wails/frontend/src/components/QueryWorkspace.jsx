@@ -10,7 +10,8 @@ import StructuredViewerModal from './StructuredViewerModal'
 import QueryHistoryModal, { titleFromSql } from './QueryHistoryModal'
 import TabContextMenu from './TabContextMenu'
 import NewTabContextMenu from './NewTabContextMenu'
-import { detectType } from '../utils/structured'
+import SelectableResultTable from './SelectableResultTable'
+import { formatSelectionLabel } from '../utils/gridSelection'
 
 function makeTab(seq, overrides = {}) {
   return {
@@ -679,7 +680,19 @@ export default function QueryWorkspace({
   onOpenTableScriptsRef.current = onOpenTableScripts
 
   const [copyToast, setCopyToast] = useState('')
+  const copyToastTimerRef = useRef(null)
   const [editorError, setEditorError] = useState('')
+
+  const showCopyToast = useCallback((msg, durationMs = 1800) => {
+    if (!msg) return
+    setCopyToast(msg)
+    if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current)
+    copyToastTimerRef.current = setTimeout(() => setCopyToast(''), durationMs)
+  }, [])
+
+  useEffect(() => () => {
+    if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current)
+  }, [])
 
   const openQueryInNewTab = useCallback((sqlText, tabTitle, autoRun = false) => {
     const t = createTab({ sql: sqlText, title: tabTitle || 'Consulta', savedSql: '', showResults: false })
@@ -756,8 +769,8 @@ export default function QueryWorkspace({
     if (!visible) return
 
     const handleKeyDown = (e) => {
+      const wasHandledByEditor = e.defaultPrevented || editorRef.current?.hasFocus
       if (e.key === 'F5') {
-        const wasHandledByEditor = e.defaultPrevented || editorRef.current?.hasFocus
         e.preventDefault()
         const cur = activeRef.current
         if (!wasHandledByEditor && cur && !cur.running && cur.sql?.trim()) {
@@ -790,6 +803,7 @@ export default function QueryWorkspace({
           if (target) onOpenTableRelationsRef.current?.(target)
         }
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+        if (e.defaultPrevented || resultsContainerRef.current?.contains(document.activeElement)) return
         e.preventDefault()
         if (!wasHandledByEditor) {
           const target = getTargetIdentifier()
@@ -1015,6 +1029,7 @@ export default function QueryWorkspace({
               onInsertScript={set => setInsertTarget({ set, sql: active.lastSql || active.sql })}
               onExportCsv={setCsvTarget}
               onOpenCell={setViewer}
+              onCopyFeedback={showCopyToast}
             />
           </div>
         </>
@@ -1084,7 +1099,7 @@ export default function QueryWorkspace({
 
       {/* Copy Toast feedback */}
       {copyToast && (
-        <div className="fixed bottom-4 right-4 z-50 bg-[#18191a] border border-brand/70 text-white text-xs px-3 py-1.5 rounded-lg shadow-xl flex items-center gap-2 pointer-events-none transition-all">
+        <div className="fixed bottom-4 right-4 z-50 bg-[#18191a] border border-brand-accent/70 text-white text-xs px-3 py-1.5 rounded-lg shadow-xl flex items-center gap-2 pointer-events-none transition-all">
           <Check className="w-3.5 h-3.5 text-emerald-400" />
           <span>{copyToast}</span>
         </div>
@@ -1151,6 +1166,7 @@ export function ResultArea({
   onInsertScript,
   onExportCsv,
   onOpenCell,
+  onCopyFeedback,
 }) {
   const [copiedMessages, setCopiedMessages] = useState(false)
 
@@ -1322,6 +1338,7 @@ export function ResultArea({
                   onInsertScript={onInsertScript}
                   onExportCsv={onExportCsv}
                   onOpenCell={onOpenCell}
+                  onCopyFeedback={onCopyFeedback}
                 />
               ))}
             </div>
@@ -1385,57 +1402,14 @@ export function ResultArea({
   )
 }
 
-// A JSON / XML cell shows only its beginning on one line; the whole value opens in the viewer.
-const SUMMARY_CHARS = 100
-function summarize(value) {
-  const oneLine = value.slice(0, SUMMARY_CHARS * 2).replace(/\s+/g, ' ').trim()
-  return oneLine.length > SUMMARY_CHARS || value.length > SUMMARY_CHARS * 2 ? `${oneLine.slice(0, SUMMARY_CHARS)}…` : oneLine
-}
-
-// Plain values are cut to a fixed width so one long value (a hex signature, a text blob)
-// does not widen its whole column; the full value stays in the tooltip and is what gets copied.
-const MAX_CELL_CHARS = 60
-const TOOLTIP_CHARS = 600
-function clip(value) {
-  return value.length > MAX_CELL_CHARS ? `${value.slice(0, MAX_CELL_CHARS)}…` : value
-}
-
-const cellText = (v) => (v === null || v === undefined ? '' : String(v))
 const MIN_GRID_HEIGHT = 80
 
-function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, onOpenCell }) {
+function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, onOpenCell, onCopyFeedback }) {
   const { columns = [], rows = [], types = [] } = set
   const [height, setHeight] = useState(null) // null = automatic (up to 45% of the window)
-  const [sel, setSel] = useState(null) // { r, c } selected cell
-  const [menu, setMenu] = useState(null) // { x, y, r, c }
+  const [selSummary, setSelSummary] = useState(null)
   const boxRef = useRef(null)
-
-  useEffect(() => {
-    if (!menu) return
-    const close = () => setMenu(null)
-    const onKey = (e) => { if (e.key === 'Escape') close() }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('blur', close)
-    return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('blur', close)
-    }
-  }, [menu])
-
-  const copy = (text) => { try { navigator.clipboard?.writeText(text) } catch { /* clipboard unavailable */ } }
-  const copyCell = (r, c) => copy(cellText(rows[r]?.[c]))
-  const copyRow = (r) => copy(rows[r].map(cellText).join('\t'))
-  const copyColumn = (c, withHeader) => copy([...(withHeader ? [columns[c]] : []), ...rows.map(row => cellText(row[c]))].join('\n'))
-  const copyAll = () => copy([columns.join('\t'), ...rows.map(row => row.map(cellText).join('\t'))].join('\n'))
-
-  const onKeyDown = (e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C') && !window.getSelection()?.toString() && sel) {
-      e.preventDefault()
-      copyCell(sel.r, sel.c)
-    }
-  }
+  const tableRef = useRef(null)
 
   // Drag the bottom edge to resize this result set, like Management Studio.
   const startResize = (e) => {
@@ -1453,13 +1427,31 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
     window.addEventListener('pointerup', up)
   }
 
+  const selLabel = selSummary?.cellCount > 0 ? formatSelectionLabel(selSummary) : ''
+
   return (
     <div className="flex flex-col flex-shrink-0">
       <div className="flex items-center gap-2 mb-1">
         {total > 1 && (
           <span className="text-[10px] text-slate-500">Resultado {index + 1} · {rows.length} fila(s)</span>
         )}
+        {selLabel && (
+          <span className="text-[11px] px-2 py-0.5 rounded-md bg-brand-dark/35 border border-brand-accent/50 text-brand-light font-medium select-none">
+            {selLabel}
+          </span>
+        )}
         <div className="flex-1" />
+        {selSummary?.cellCount > 0 && (
+          <button
+            type="button"
+            onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
+            className="btn-secondary text-[11px] py-1 px-2 text-brand-light border-brand-accent/50"
+            title="Copiar celdas o filas seleccionadas (Ctrl+C · Ctrl+Shift+C con encabezados)"
+          >
+            <Copy className="w-3 h-3" />
+            Copiar selección
+          </button>
+        )}
         <button
           onClick={() => onInsertScript?.(set)}
           disabled={rows.length === 0}
@@ -1484,121 +1476,29 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
           Mostrando solo las primeras {rows.length} filas; hay más. Sube el límite o acota la consulta.
         </div>
       )}
-      <div
-        ref={boxRef}
-        tabIndex={0}
-        onKeyDown={onKeyDown}
-        className="overflow-auto rounded-t-xl border border-surface-600 outline-none select-text"
-        style={height ? { height } : { maxHeight: '45vh' }}
-      >
-        <table className="border-collapse min-w-full" style={{ fontSize: `${fontSize || 12}px` }}>
-          <thead className="sticky top-0 z-10">
-            <tr style={{ background: '#111B2C' }}>
-              <th className="px-2 py-1.5 text-right text-slate-600 font-normal border-r border-surface-700/60 w-10">#</th>
-              {columns.map((c, i) => {
-                const isLast = i === columns.length - 1
-                return (
-                  <th
-                    key={i}
-                    className={clsx(
-                      'px-3 py-1.5 text-left font-medium text-slate-300 whitespace-nowrap',
-                      isLast ? 'w-full border-r-0' : 'border-r border-surface-700/60'
-                    )}
-                  >
-                    {c}
-                  </th>
-                )
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 ? (
-              <tr>
-                <td colSpan={columns.length + 1} className="text-center py-6 text-slate-500">
-                  Sin filas.
-                </td>
-              </tr>
-            ) : rows.map((row, r) => (
-              <tr key={r} className={r % 2 === 0 ? 'hover:bg-surface-700/30' : 'bg-surface-800/30 hover:bg-surface-700/30'}>
-                <td className="px-2 py-1 text-right text-slate-600 font-mono border-r border-surface-700/60">{r + 1}</td>
-                {row.map((cell, c) => {
-                  const isLast = c === columns.length - 1
-                  // JSON / XML values open in a viewer when clicked.
-                  const structured = onOpenCell ? detectType(cell, types[c]) : null
-                  return (
-                    <td
-                      key={c}
-                      className={clsx(
-                        'px-3 py-1 font-mono whitespace-nowrap align-top',
-                        isLast ? 'border-r-0' : 'border-r border-surface-700/60',
-                        sel && sel.r === r && sel.c === c ? 'outline outline-1 -outline-offset-1 outline-brand-light bg-brand-dark/30 ' : '',
-                        structured ? 'max-w-[320px] overflow-hidden text-ellipsis text-sky-300 cursor-pointer hover:bg-sky-500/10 underline decoration-dotted underline-offset-2' : 'text-slate-200'
-                      )}
-                      title={structured
-                        ? `Clic para ver como ${structured.toUpperCase()}`
-                        : typeof cell === 'string' && cell.length > MAX_CELL_CHARS
-                        ? `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
-                        : undefined}
-                      onClick={() => {
-                        setSel({ r, c })
-                        if (!structured) return
-                        if (window.getSelection()?.toString()) return // the user is selecting text, not opening
-                        onOpenCell({ value: cell, hint: structured, subtitle: `${columns[c]} · fila ${r + 1}` })
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        setSel({ r, c })
-                        setMenu({ x: e.clientX, y: e.clientY, r, c })
-                      }}
-                    >
-                      {cell === null
-                        ? <span className="text-slate-600 italic">NULL</span>
-                        : cell === ''
-                        ? <span className="text-slate-600">(vacío)</span>
-                        : structured
-                        ? summarize(cell)
-                        : typeof cell === 'string'
-                        ? clip(cell)
-                        : cell}
-                    </td>
-                  )
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <SelectableResultTable
+        ref={tableRef}
+        scrollRef={boxRef}
+        columns={columns}
+        rows={rows}
+        types={types}
+        fontSize={fontSize || 12}
+        height={height}
+        maxHeight="45vh"
+        clipValues
+        onOpenCell={onOpenCell}
+        onCopyFeedback={onCopyFeedback}
+        onSelectionChange={setSelSummary}
+        containerClassName="overflow-auto rounded-t-xl border border-surface-600 outline-none"
+        rowNumberWidthClass="w-10"
+        emptyText="Sin filas."
+      />
       <div
         onPointerDown={startResize}
         onDoubleClick={() => setHeight(null)}
         className="h-2 flex-shrink-0 cursor-row-resize rounded-b-xl border border-t-0 border-surface-600 bg-surface-800/60 hover:bg-brand-dark/50 transition-colors"
         title="Arrastra para cambiar el alto · doble clic para restablecer"
       />
-      {menu && (
-        <div
-          className="fixed z-50 min-w-[190px] rounded-lg border border-surface-600/90 py-1 text-xs shadow-2xl select-none"
-          style={{ top: menu.y, left: menu.x, background: '#18191a' }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          {[
-            ['Copiar celda', () => copyCell(menu.r, menu.c)],
-            ['Copiar fila', () => copyRow(menu.r)],
-            ['Copiar columna', () => copyColumn(menu.c, false)],
-            ['Copiar columna con encabezado', () => copyColumn(menu.c, true)],
-            ['Copiar todo con encabezados', copyAll],
-          ].map(([label, fn]) => (
-            <button
-              key={label}
-              type="button"
-              onClick={() => { fn(); setMenu(null) }}
-              className="w-full px-3 py-1.5 text-left text-slate-200 hover:text-white hover:bg-brand-dark/40"
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   )
 }

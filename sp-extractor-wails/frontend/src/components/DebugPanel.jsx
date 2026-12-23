@@ -1,9 +1,11 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {
   ArrowLeft, Play, Ban, Loader2, AlertCircle, ChevronRight, ChevronDown, Bug, Terminal,
-  CheckCircle2, XCircle, Undo2, Info, SlidersHorizontal,
+  CheckCircle2, XCircle, Undo2, Info, SlidersHorizontal, Copy, Check,
 } from 'lucide-react'
 import clsx from 'clsx'
+import SelectableResultTable from './SelectableResultTable'
+import { formatSelectionLabel } from '../utils/gridSelection'
 
 const go = () => import('../../wailsjs/go/main/App')
 
@@ -505,6 +507,81 @@ function SourcePane({ source, sources, onPick, executed, selected, fallbackText 
 
 // ------------------------------------------------------------ results / output
 
+function DebugResultSet({ set, index }) {
+  const columns = set.columns || []
+  const rows = set.rows || []
+  const tableRef = useRef(null)
+  const [selSummary, setSelSummary] = useState(null)
+  const [copyFeedback, setCopyFeedback] = useState('')
+  const timerRef = useRef(null)
+
+  const showFeedback = useCallback((msg) => {
+    setCopyFeedback(msg || 'Copiado')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setCopyFeedback(''), 1600)
+  }, [])
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+  }, [])
+
+  const selLabel = selSummary?.cellCount > 0 ? formatSelectionLabel(selSummary) : ''
+
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-1 flex-wrap">
+        <p className="text-[11px] text-slate-500">
+          Resultado {index + 1} · {rows.length} fila(s){set.truncated ? ' (se muestran las primeras; hay más)' : ''}
+        </p>
+        {selLabel && (
+          <span className="px-1.5 py-0.5 rounded bg-brand-dark/35 border border-brand-accent/50 text-brand-light text-[10px] font-medium select-none">
+            {selLabel}
+          </span>
+        )}
+        <div className="flex-1" />
+        {copyFeedback && (
+          <span className="text-[11px] text-emerald-400 flex items-center gap-1 select-none">
+            <Check className="w-3 h-3" />
+            <span>{copyFeedback}</span>
+          </span>
+        )}
+        {selSummary?.cellCount > 0 && (
+          <button
+            type="button"
+            onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
+            className="text-[11px] text-brand-light hover:text-white flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-brand-dark/30 transition-colors"
+            title="Copiar celdas o filas seleccionadas (Ctrl+C)"
+          >
+            <Copy className="w-3 h-3" />
+            <span>Copiar selección</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => tableRef.current?.copyAll()}
+          className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1"
+          title="Copiar toda la tabla con encabezados"
+        >
+          <Copy className="w-3 h-3" />
+          <span>Copiar tabla</span>
+        </button>
+      </div>
+      <SelectableResultTable
+        ref={tableRef}
+        columns={columns}
+        rows={rows}
+        maxHeight="55vh"
+        onCopyFeedback={showFeedback}
+        onSelectionChange={setSelSummary}
+        containerClassName="overflow-auto rounded-xl border border-surface-600 outline-none"
+        tableClassName="text-xs"
+        rowNumberWidthClass="w-8"
+        emptyText="Sin filas."
+      />
+    </div>
+  )
+}
+
 function ResultsView({ sets }) {
   if (sets.length === 0) {
     return <p className="text-sm text-slate-500 p-4">El procedimiento no devolvió conjuntos de resultados.</p>
@@ -512,51 +589,7 @@ function ResultsView({ sets }) {
   return (
     <div className="h-full overflow-auto flex flex-col gap-4 pr-1">
       {sets.map((set, i) => (
-        <div key={i}>
-          <p className="text-[11px] text-slate-500 mb-1">
-            Resultado {i + 1} · {set.rows.length} fila(s){set.truncated ? ' (se muestran las primeras; hay más)' : ''}
-          </p>
-          <div className="overflow-auto rounded-xl border border-surface-600" style={{ maxHeight: '55vh' }}>
-            <table className="text-xs border-collapse min-w-full">
-              <thead className="sticky top-0"><tr style={{ background: '#111B2C' }}>
-                {set.columns.map((c, ci) => {
-                  const isLast = ci === set.columns.length - 1
-                  return (
-                    <th
-                      key={ci}
-                      className={clsx(
-                        "px-3 py-1.5 text-left font-medium text-slate-300 whitespace-nowrap",
-                        isLast ? "w-full border-r-0" : "border-r border-surface-700/60"
-                      )}
-                    >
-                      {c}
-                    </th>
-                  )
-                })}
-              </tr></thead>
-              <tbody>
-                {set.rows.map((row, r) => (
-                  <tr key={r} className={r % 2 ? 'bg-surface-800/30' : ''}>
-                    {row.map((cell, c) => {
-                      const isLast = c === set.columns.length - 1
-                      return (
-                        <td
-                          key={c}
-                          className={clsx(
-                            "px-3 py-1 font-mono text-slate-200 whitespace-nowrap",
-                            isLast ? "border-r-0" : "border-r border-surface-700/60"
-                          )}
-                        >
-                          {cell === null ? <span className="text-slate-600 italic">NULL</span> : cell}
-                        </td>
-                      )
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <DebugResultSet key={i} set={set} index={i} />
       ))}
     </div>
   )
