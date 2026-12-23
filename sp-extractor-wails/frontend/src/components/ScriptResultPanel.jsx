@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import {
   CheckCircle2,
   XCircle,
@@ -10,9 +10,89 @@ import {
   Check,
   FileCode2,
 } from 'lucide-react'
-import clsx from 'clsx'
+import SelectableResultTable from './SelectableResultTable'
+import { formatSelectionLabel } from '../utils/gridSelection'
 
-const cellText = (v) => (v === null || v === undefined ? '' : String(v))
+function ScriptResultSetCard({ set, index, total }) {
+  const columns = set.columns || []
+  const rows = set.rows || []
+  const tableRef = useRef(null)
+  const [selSummary, setSelSummary] = useState(null)
+  const [copyFeedback, setCopyFeedback] = useState('')
+  const timerRef = useRef(null)
+
+  const showFeedback = useCallback((msg) => {
+    setCopyFeedback(msg || 'Copiado')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setCopyFeedback(''), 1600)
+  }, [])
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+  }, [])
+
+  const selLabel = selSummary?.cellCount > 0 ? formatSelectionLabel(selSummary) : ''
+
+  return (
+    <div className="rounded-xl border border-surface-600/70 overflow-hidden bg-surface-900/40">
+      <div className="flex items-center gap-2 px-3 py-1.5 bg-surface-800/80 border-b border-surface-600/70 text-[11px] text-slate-400 flex-wrap">
+        <span>Conjunto {index + 1} de {total}</span>
+        <span>·</span>
+        <span>{rows.length} fila(s)</span>
+        {selLabel && (
+          <span className="px-1.5 py-0.5 rounded bg-brand-dark/35 border border-brand-accent/50 text-brand-light text-[10px] font-medium select-none">
+            {selLabel}
+          </span>
+        )}
+        <div className="flex-1" />
+        {copyFeedback && (
+          <span className="text-[11px] text-emerald-400 flex items-center gap-1 select-none">
+            <Check className="w-3 h-3" />
+            <span>{copyFeedback}</span>
+          </span>
+        )}
+        {selSummary?.cellCount > 0 && (
+          <button
+            type="button"
+            onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
+            className="text-[11px] text-brand-light hover:text-white flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-brand-dark/30 transition-colors"
+            title="Copiar celdas o filas seleccionadas (Ctrl+C)"
+          >
+            <Copy className="w-3 h-3" />
+            <span>Copiar selección</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => tableRef.current?.copyAll()}
+          className="text-[11px] hover:text-white flex items-center gap-1 text-slate-400"
+          title="Copiar toda la tabla con encabezados"
+        >
+          <Copy className="w-3 h-3" />
+          <span>Copiar tabla</span>
+        </button>
+      </div>
+
+      <SelectableResultTable
+        ref={tableRef}
+        columns={columns}
+        rows={rows}
+        maxHeight="260px"
+        onCopyFeedback={showFeedback}
+        onSelectionChange={setSelSummary}
+        containerClassName="overflow-auto outline-none"
+        tableClassName="text-[11px] font-mono"
+        headerCellClassName="px-3 py-1"
+        cellPaddingClassName="px-3 py-1"
+        rowNumberWidthClass="w-8"
+        emptyText="Sin filas devueltas"
+        emptyClassName="text-center py-4 text-slate-500 italic"
+        evenRowClass="bg-surface-900/20"
+        rowStripeClass="bg-surface-800/20"
+      />
+    </div>
+  )
+}
 
 export default function ScriptResultPanel({
   script,
@@ -20,16 +100,6 @@ export default function ScriptResultPanel({
   isRunning,
   onRetrySingle,
 }) {
-  const [copied, setCopied] = useState(false)
-  const [selectedCell, setSelectedCell] = useState(null)
-
-  const copy = (text) => {
-    try {
-      navigator.clipboard?.writeText(text)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1200)
-    } catch { /* ignore */ }
-  }
 
   if (!script) {
     return (
@@ -161,103 +231,9 @@ export default function ScriptResultPanel({
             {/* If there are tabular result sets */}
             {sets.length > 0 ? (
               <div className="space-y-4">
-                {sets.map((set, sIdx) => {
-                  const columns = set.columns || []
-                  const rows = set.rows || []
-                  return (
-                    <div key={sIdx} className="rounded-xl border border-surface-600/70 overflow-hidden bg-surface-900/40">
-                      <div className="flex items-center gap-2 px-3 py-1.5 bg-surface-800/80 border-b border-surface-600/70 text-[11px] text-slate-400">
-                        <span>Conjunto {sIdx + 1} de {sets.length}</span>
-                        <span>·</span>
-                        <span>{rows.length} fila(s)</span>
-                        <div className="flex-1" />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const header = columns.join('\t')
-                            const body = rows.map((r) => r.map(cellText).join('\t')).join('\n')
-                            copy(`${header}\n${body}`)
-                          }}
-                          className="text-[11px] hover:text-white flex items-center gap-1 text-slate-400"
-                        >
-                          <Copy className="w-3 h-3" />
-                          <span>{copied ? 'Copiado' : 'Copiar tabla'}</span>
-                        </button>
-                      </div>
-
-                      <div className="overflow-auto max-h-[260px]">
-                        <table className="border-collapse text-[11px] min-w-full font-mono">
-                          <thead className="sticky top-0 z-10 bg-surface-800 border-b border-surface-600">
-                            <tr>
-                              <th className="px-2 py-1 text-right text-slate-500 font-normal border-r border-surface-700/60 w-8">#</th>
-                              {columns.map((c, cIdx) => {
-                                const isLast = cIdx === columns.length - 1
-                                return (
-                                  <th
-                                    key={cIdx}
-                                    className={clsx(
-                                      "px-3 py-1 text-left font-medium text-slate-300 whitespace-nowrap",
-                                      isLast ? "w-full border-r-0" : "border-r border-surface-700/60"
-                                    )}
-                                  >
-                                    {c}
-                                  </th>
-                                )
-                              })}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {rows.length === 0 ? (
-                              <tr>
-                                <td colSpan={columns.length + 1} className="text-center py-4 text-slate-500 italic">
-                                  Sin filas devueltas
-                                </td>
-                              </tr>
-                            ) : (
-                              rows.map((row, rIdx) => (
-                                <tr
-                                  key={rIdx}
-                                  className={rIdx % 2 === 0 ? 'bg-surface-900/20 hover:bg-surface-700/30' : 'bg-surface-800/20 hover:bg-surface-700/30'}
-                                >
-                                  <td className="px-2 py-1 text-right text-slate-500 font-mono border-r border-surface-700/60">
-                                    {rIdx + 1}
-                                  </td>
-                                  {row.map((cell, cIdx) => {
-                                    const isLast = cIdx === columns.length - 1
-                                    const isSel = selectedCell?.s === sIdx && selectedCell?.r === rIdx && selectedCell?.c === cIdx
-                                    return (
-                                      <td
-                                        key={cIdx}
-                                        onClick={() => {
-                                          setSelectedCell({ s: sIdx, r: rIdx, c: cIdx })
-                                          copy(cellText(cell))
-                                        }}
-                                        className={clsx(
-                                          'px-3 py-1 font-mono whitespace-nowrap align-top cursor-pointer text-slate-200',
-                                          isLast ? 'border-r-0' : 'border-r border-surface-700/60',
-                                          isSel && 'bg-brand-dark/40 outline outline-1 -outline-offset-1 outline-sky-400'
-                                        )}
-                                        title="Clic para copiar valor"
-                                      >
-                                        {cell === null ? (
-                                          <span className="text-slate-500 italic">NULL</span>
-                                        ) : cell === '' ? (
-                                          <span className="text-slate-500 italic">(vacío)</span>
-                                        ) : (
-                                          cell
-                                        )}
-                                      </td>
-                                    )
-                                  })}
-                                </tr>
-                              ))
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )
-                })}
+                {sets.map((set, sIdx) => (
+                  <ScriptResultSetCard key={sIdx} set={set} index={sIdx} total={sets.length} />
+                ))}
               </div>
             ) : null}
           </div>
