@@ -4,6 +4,7 @@ import {
   createEmptySelection,
   cellText,
   isCellSelected,
+  isAllSelectedFast,
   getRowSelectionState,
   getColSelectionState,
   startCellPointerSelection,
@@ -257,4 +258,30 @@ test('every UI theme defines dedicated cell and header selection CSS variables',
   }
   assert.ok(uniqueBorders.size >= 5, 'themes should have distinct selection border colors')
   assert.ok(uniqueBgs.size >= 6, 'themes should have distinct selection background colors')
+})
+
+test('handles 10,000-row datasets efficiently for Ctrl+Click, select-all, and column states', () => {
+  const bigCols = Array.from({ length: 12 }, (_, i) => `col_${i}`)
+  const bigRows = Array.from({ length: 10000 }, (_, r) => bigCols.map((_, c) => `${r}_${c}`))
+  const bigDims = { rowCount: bigRows.length, colCount: bigCols.length }
+
+  const t0 = performance.now()
+  const all = selectAllCells(bigDims.rowCount, bigDims.colCount)
+  assert.equal(isAllSelectedFast(all, bigDims.rowCount, bigDims.colCount), true)
+  assert.equal(getSelectionSummary(all, bigDims.rowCount, bigDims.colCount).cellCount, 120000)
+
+  // Ctrl+Click first and last rows (far apart) should only inspect merged intervals, not all 10,000 rows
+  let { selection } = startCellPointerSelection(createEmptySelection(), 0, 1, bigDims)
+  selection = commitDragSelection(selection)
+  ;({ selection } = startCellPointerSelection(selection, 9999, 10, { ...bigDims, ctrlKey: true }))
+  selection = commitDragSelection(selection)
+
+  assert.equal(isAllSelectedFast(selection, bigDims.rowCount, bigDims.colCount), false)
+  assert.equal(getColSelectionState(selection, 1, bigDims.rowCount), 'partial')
+  assert.equal(getColSelectionState(selection, 10, bigDims.rowCount), 'partial')
+  assert.equal(getColSelectionState(selection, 5, bigDims.rowCount), 'none')
+  assert.equal(getSelectionSummary(selection, bigDims.rowCount, bigDims.colCount).cellCount, 2)
+  assert.equal(formatSelectionText(selection, bigCols, bigRows), '0_1\n9999_10')
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 200, `expected < 200ms for 10,000-row operations, got ${elapsedMs.toFixed(2)}ms`)
 })

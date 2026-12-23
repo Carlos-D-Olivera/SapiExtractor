@@ -127,6 +127,38 @@ export function isRowFullySelected(selection, r, colCount) {
   return getRowSelectionState(selection, r, colCount) === 'full'
 }
 
+export function isAllSelectedFast(selection, rowCount, colCount) {
+  if (!selection || rowCount <= 0 || colCount <= 0) return false
+  const ops = getAllOps(selection)
+  if (ops.length !== 1) return false
+  const op = ops[0]
+  return op.op === 'add' && op.r1 <= 0 && op.r2 >= rowCount - 1 && op.c1 <= 0 && op.c2 >= colCount - 1
+}
+
+function getMergedAddRowIntervals(ops, rowCount) {
+  const raw = []
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i]
+    if (op.op !== 'add') continue
+    const r1 = Math.max(0, op.r1)
+    const r2 = Math.min(rowCount - 1, op.r2)
+    if (r1 <= r2) raw.push([r1, r2])
+  }
+  if (raw.length <= 1) return raw
+  raw.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const merged = [raw[0]]
+  for (let i = 1; i < raw.length; i += 1) {
+    const prev = merged[merged.length - 1]
+    const cur = raw[i]
+    if (cur[0] <= prev[1] + 1) {
+      if (cur[1] > prev[1]) prev[1] = cur[1]
+    } else {
+      merged.push(cur)
+    }
+  }
+  return merged
+}
+
 export function getColSelectionState(selection, c, rowCount) {
   if (!selection || rowCount <= 0) return 'none'
   const ops = getAllOps(selection)
@@ -141,24 +173,52 @@ export function getColSelectionState(selection, c, rowCount) {
     return r1 === 0 && r2 === rowCount - 1 ? 'full' : 'partial'
   }
 
-  let anyAddCoversCol = false
+  const colAddOps = []
+  let minR = Infinity
+  let maxR = -1
   for (let i = 0; i < ops.length; i += 1) {
-    if (ops[i].op === 'add' && c >= ops[i].c1 && c <= ops[i].c2) {
-      anyAddCoversCol = true
-      break
+    const op = ops[i]
+    if (op.op === 'add' && c >= op.c1 && c <= op.c2) {
+      const r1 = Math.max(0, op.r1)
+      const r2 = Math.min(rowCount - 1, op.r2)
+      if (r1 <= r2) {
+        colAddOps.push(op)
+        if (r1 < minR) minR = r1
+        if (r2 > maxR) maxR = r2
+      }
     }
   }
-  if (!anyAddCoversCol) return 'none'
+  if (colAddOps.length === 0) return 'none'
 
   let hasSelected = false
-  let hasUnselected = false
-  for (let r = 0; r < rowCount; r += 1) {
-    if (isCellSelected(selection, r, c)) {
-      hasSelected = true
-    } else {
-      hasUnselected = true
-    }
+  let hasUnselected = minR > 0 || maxR < rowCount - 1
+
+  // Probe boundary rows of add ops first for fast O(ops) partial detection.
+  for (let i = 0; i < colAddOps.length; i += 1) {
+    const r1 = Math.max(0, colAddOps[i].r1)
+    const r2 = Math.min(rowCount - 1, colAddOps[i].r2)
+    if (isCellSelected(selection, r1, c)) hasSelected = true
+    else hasUnselected = true
     if (hasSelected && hasUnselected) return 'partial'
+    if (r2 !== r1) {
+      if (isCellSelected(selection, r2, c)) hasSelected = true
+      else hasUnselected = true
+      if (hasSelected && hasUnselected) return 'partial'
+    }
+  }
+
+  const intervals = getMergedAddRowIntervals(colAddOps, rowCount)
+  for (let iv = 0; iv < intervals.length; iv += 1) {
+    const [r1, r2] = intervals[iv]
+    if (iv > 0 && r1 > intervals[iv - 1][1] + 1) {
+      hasUnselected = true
+      if (hasSelected) return 'partial'
+    }
+    for (let r = r1; r <= r2; r += 1) {
+      if (isCellSelected(selection, r, c)) hasSelected = true
+      else hasUnselected = true
+      if (hasSelected && hasUnselected) return 'partial'
+    }
   }
   return hasSelected ? 'full' : 'none'
 }
@@ -438,13 +498,6 @@ function getAddOpsBounds(ops, rowCount, colCount) {
   return { minR, maxR, minC, maxC }
 }
 
-function anyAddOpCoversRow(ops, r) {
-  for (let i = 0; i < ops.length; i += 1) {
-    if (ops[i].op === 'add' && r >= ops[i].r1 && r <= ops[i].r2) return true
-  }
-  return false
-}
-
 export function getSelectionSummary(selection, rowCount, colCount) {
   const empty = {
     cellCount: 0,
@@ -480,25 +533,28 @@ export function getSelectionSummary(selection, rowCount, colCount) {
 
   const bounds = getAddOpsBounds(ops, rowCount, colCount)
   if (!bounds) return empty
+  const rowIntervals = getMergedAddRowIntervals(ops, rowCount)
 
   let cellCount = 0
   let selectedRows = 0
   let fullRowCount = 0
   let firstCell = null
 
-  for (let r = bounds.minR; r <= bounds.maxR; r += 1) {
-    if (!anyAddOpCoversRow(ops, r)) continue
-    let rowSelectedCells = 0
-    for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
-      if (isCellSelected(selection, r, c)) {
-        rowSelectedCells += 1
-        cellCount += 1
-        if (!firstCell) firstCell = { r, c }
+  for (let iv = 0; iv < rowIntervals.length; iv += 1) {
+    const [r1, r2] = rowIntervals[iv]
+    for (let r = r1; r <= r2; r += 1) {
+      let rowSelectedCells = 0
+      for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
+        if (isCellSelected(selection, r, c)) {
+          rowSelectedCells += 1
+          cellCount += 1
+          if (!firstCell) firstCell = { r, c }
+        }
       }
-    }
-    if (rowSelectedCells > 0) {
-      selectedRows += 1
-      if (rowSelectedCells === colCount) fullRowCount += 1
+      if (rowSelectedCells > 0) {
+        selectedRows += 1
+        if (rowSelectedCells === colCount) fullRowCount += 1
+      }
     }
   }
 
@@ -516,14 +572,17 @@ export function getSelectedRowIndices(selection, rowCount, colCount) {
   const ops = getAllOps(selection)
   const bounds = getAddOpsBounds(ops, rowCount, colCount)
   if (!bounds) return []
+  const rowIntervals = getMergedAddRowIntervals(ops, rowCount)
 
   const indices = []
-  for (let r = bounds.minR; r <= bounds.maxR; r += 1) {
-    if (!anyAddOpCoversRow(ops, r)) continue
-    for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
-      if (isCellSelected(selection, r, c)) {
-        indices.push(r)
-        break
+  for (let iv = 0; iv < rowIntervals.length; iv += 1) {
+    const [r1, r2] = rowIntervals[iv]
+    for (let r = r1; r <= r2; r += 1) {
+      for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
+        if (isCellSelected(selection, r, c)) {
+          indices.push(r)
+          break
+        }
       }
     }
   }
@@ -538,21 +597,24 @@ export function formatSelectionText(selection, columns, rows, { includeHeaders =
   const ops = getAllOps(selection)
   const bounds = getAddOpsBounds(ops, rowCount, colCount)
   if (!bounds) return ''
+  const rowIntervals = getMergedAddRowIntervals(ops, rowCount)
 
   const selectedRows = []
   const colSet = includeHeaders ? new Set() : null
 
-  for (let r = bounds.minR; r <= bounds.maxR; r += 1) {
-    if (!anyAddOpCoversRow(ops, r)) continue
-    const cols = []
-    for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
-      if (isCellSelected(selection, r, c)) {
-        cols.push(c)
-        if (colSet) colSet.add(c)
+  for (let iv = 0; iv < rowIntervals.length; iv += 1) {
+    const [r1, r2] = rowIntervals[iv]
+    for (let r = r1; r <= r2; r += 1) {
+      const cols = []
+      for (let c = bounds.minC; c <= bounds.maxC; c += 1) {
+        if (isCellSelected(selection, r, c)) {
+          cols.push(c)
+          if (colSet) colSet.add(c)
+        }
       }
-    }
-    if (cols.length > 0) {
-      selectedRows.push({ r, cols })
+      if (cols.length > 0) {
+        selectedRows.push({ r, cols })
+      }
     }
   }
 

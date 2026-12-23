@@ -94,4 +94,18 @@ test('renders selectable grid coordinates in QueryWorkspace and ScriptResultPane
   assert.match(scriptHtml, /data-grid-row="0"/)
   assert.match(scriptHtml, /data-grid-col="0"/)
   assert.match(scriptHtml, />OK-1<\/td>/)
+  assert.doesNotMatch(queryHtml, /cursor-cell/)
+  assert.doesNotMatch(scriptHtml, /cursor-cell/)
+
+  // Large result sets (>120 rows) virtualize initial DOM render instead of mounting every row at once
+  const bigRows = Array.from({ length: 500 }, (_, i) => [String(i), `Row ${i}`])
+  const bigHtml = renderResult({
+    sets: [{ columns: ['id', 'label'], types: ['INT', 'VARCHAR'], rows: bigRows, truncated: false }],
+    messages: [],
+    message: '500 fila(s).',
+    durationMs: 4,
+    rowCount: 500,
+  })
+  assert.match(bigHtml, /data-grid-row="0"/)
+  assert.doesNotMatch(bigHtml, /data-grid-row="499"/)
 })
