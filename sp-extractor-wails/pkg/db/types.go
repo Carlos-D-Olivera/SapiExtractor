@@ -83,6 +83,7 @@ type MetaColumn struct {
 	DataType string `json:"dataType"`
 	Nullable bool   `json:"nullable"`
 	Identity bool   `json:"identity"`
+	Computed bool   `json:"computed,omitempty"`
 	// IdentitySeed/IdentityStep are only meaningful for SQL Server identities.
 	IdentitySeed int64 `json:"identitySeed"`
 	IdentityStep int64 `json:"identityStep"`
@@ -94,6 +95,7 @@ type MetaColumn struct {
 type MetaIndex struct {
 	Name     string   `json:"name"`
 	Unique   bool     `json:"unique"`
+	Filtered bool     `json:"filtered,omitempty"`
 	Columns  []string `json:"columns"`
 	Included []string `json:"included"`
 	// Definition, when set, is a complete CREATE INDEX statement (PostgreSQL).

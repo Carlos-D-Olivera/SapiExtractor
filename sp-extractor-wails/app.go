@@ -21,6 +21,7 @@ import (
 	"sp-extractor-wails/pkg/config"
 	"sp-extractor-wails/pkg/db"
 	"sp-extractor-wails/pkg/db/extractors"
+	"sp-extractor-wails/pkg/db/gridedit"
 	"sp-extractor-wails/pkg/db/scriptgen"
 	"sp-extractor-wails/pkg/store"
 	"sp-extractor-wails/pkg/update"
@@ -363,10 +364,11 @@ func (a *App) PickDirectory() (string, error) {
 
 // ResultSet is a single tabular result produced by a SQL statement.
 type ResultSet struct {
-	Columns   []string    `json:"columns"`
-	Types     []string    `json:"types"`
-	Rows      [][]*string `json:"rows"`
-	Truncated bool        `json:"truncated"`
+	Columns   []string           `json:"columns"`
+	Types     []string           `json:"types"`
+	Rows      [][]*string        `json:"rows"`
+	Truncated bool               `json:"truncated"`
+	EditMeta  *gridedit.EditMeta `json:"editMeta,omitempty"`
 }
 
 // PrintMessage is a PRINT / RAISERROR informational notice captured during execution.
@@ -426,12 +428,25 @@ func (a *App) executeQuery(wsID, sqlText string, maxRows int) (QueryResponse, er
 	var affected int64
 	var dmlBatches int
 	for i, batch := range batches {
+		startSetIdx := len(resp.Sets)
 		n, isDML, err := runBatch(ctx, s.conn, batch, maxRows, &resp)
 		if err != nil {
 			if len(batches) > 1 {
 				return resp, fmt.Errorf("lote %d de %d: %w", i+1, len(batches), err)
 			}
 			return resp, err
+		}
+		if len(resp.Sets) > startSetIdx {
+			batchSets := resp.Sets[startSetIdx:]
+			colLists := make([][]string, len(batchSets))
+			for j, rs := range batchSets {
+				colLists[j] = rs.Columns
+			}
+			metas := gridedit.ResolveBatchEditMeta(ctx, s.conn, s.extractor, s.connInfo.DbType, s.connInfo.DbName, batch, colLists)
+			for j := range metas {
+				m := metas[j]
+				resp.Sets[startSetIdx+j].EditMeta = &m
+			}
 		}
 		if isDML {
 			dmlBatches++
@@ -651,9 +666,19 @@ func formatUUIDBytes(b []byte, sqlServerOrder bool) (string, bool) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), true
 }
 
-// valueToStringTyped is valueToString, but formats binary columns as 0x… hex
-// and SQL Server UNIQUEIDENTIFIER / raw UUID bytes as standard GUID strings like SSMS does.
+func isOffsetTimeType(typeName string) bool {
+	t := strings.ToUpper(strings.TrimSpace(typeName))
+	return t == "DATETIMEOFFSET" || t == "TIMESTAMPTZ" || strings.Contains(t, "WITH TIME ZONE")
+}
+
+// valueToStringTyped is valueToString, but formats binary columns as 0x… hex,
+// SQL Server UNIQUEIDENTIFIER / raw UUID bytes as standard GUID strings like SSMS does,
+// and timezone-aware timestamps with their offset preserved.
 func valueToStringTyped(v any, types []string, i int) *string {
+	if tm, ok := v.(time.Time); ok && i < len(types) && isOffsetTimeType(types[i]) {
+		s := tm.Format("2006-01-02 15:04:05.9999999 -07:00")
+		return &s
+	}
 	var raw []byte
 	switch b := v.(type) {
 	case []byte:
@@ -697,11 +722,49 @@ func valueToString(v any) *string {
 	case string:
 		s = t
 	case time.Time:
-		s = t.Format("2006-01-02 15:04:05.999")
+		s = t.Format("2006-01-02 15:04:05.9999999")
 	default:
 		s = fmt.Sprint(t)
 	}
 	return &s
+}
+
+// PreviewGridEdits validates a batch of inline grid edits against live table metadata
+// and returns the human-readable UPDATE SQL script without executing it.
+func (a *App) PreviewGridEdits(wsID string, req gridedit.ApplyRequest) (string, error) {
+	s, err := a.getSession(wsID)
+	if err != nil {
+		return "", err
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	meta, err := gridedit.LoadTableMeta(ctx, s.conn, s.extractor, s.connInfo.DbType, s.connInfo.DbName, req.Schema, req.Table)
+	if err != nil {
+		return "", fmt.Errorf("error leyendo metadatos de la tabla: %w", err)
+	}
+	script, _, err := gridedit.BuildPreviewSQL(s.connInfo.DbType, meta, req)
+	return script, err
+}
+
+// ApplyGridEdits validates and commits a batch of inline grid edits inside one
+// atomic database transaction. Row-level failures trigger a full ROLLBACK and are
+// returned cleanly inside ApplyResponse (Applied=false, Error, ErrorRow).
+func (a *App) ApplyGridEdits(wsID string, req gridedit.ApplyRequest) (gridedit.ApplyResponse, error) {
+	s, err := a.getSession(wsID)
+	if err != nil {
+		return gridedit.ApplyResponse{ErrorRow: -1}, err
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	meta, err := gridedit.LoadTableMeta(ctx, s.conn, s.extractor, s.connInfo.DbType, s.connInfo.DbName, req.Schema, req.Table)
+	if err != nil {
+		return gridedit.ApplyResponse{ErrorRow: -1}, fmt.Errorf("error leyendo metadatos de la tabla: %w", err)
+	}
+	return gridedit.Apply(ctx, s.conn, s.connInfo.DbType, meta, req, valueToStringTyped)
 }
 
 // ---- Schema / relationship model ----

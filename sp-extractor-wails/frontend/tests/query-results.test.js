@@ -109,3 +109,54 @@ test('renders selectable grid coordinates in QueryWorkspace and ScriptResultPane
   assert.match(bigHtml, /data-grid-row="0"/)
   assert.doesNotMatch(bigHtml, /data-grid-row="499"/)
 })
+
+test('renders grid edit toggle for editable and missing-PK result sets', () => {
+  const editableHtml = renderResult({
+    sets: [{
+      columns: ['Id', 'Name'],
+      types: ['INT', 'NVARCHAR'],
+      rows: [['1', 'Alice']],
+      truncated: false,
+      editMeta: {
+        editable: true,
+        schema: 'dbo',
+        table: 'Users',
+        keyKind: 'PRIMARY_KEY',
+        keyColumns: ['Id'],
+        keyColumnIndices: [0],
+        columns: [
+          { index: 0, resultName: 'Id', sourceColumn: 'Id', dataType: 'int', nullable: false, isKey: true, editable: false, readOnlyReason: 'Columna IDENTITY' },
+          { index: 1, resultName: 'Name', sourceColumn: 'Name', dataType: 'nvarchar(50)', nullable: false, isKey: false, editable: true },
+        ],
+      },
+    }],
+    messages: [],
+    message: '1 fila(s).',
+    durationMs: 2,
+    rowCount: 1,
+  })
+  assert.match(editableHtml, />Editar<\/button>/)
+  assert.match(editableHtml, /Activar edición en grilla \(dbo\.Users · PK: Id\)/)
+
+  const missingPkHtml = renderResult({
+    sets: [{
+      columns: ['Name'],
+      types: ['NVARCHAR'],
+      rows: [['Alice']],
+      truncated: false,
+      editMeta: {
+        editable: false,
+        schema: 'dbo',
+        table: 'Users',
+        missingKeyColumns: ['Id'],
+        reason: 'Incluye la llave primaria (Id) en el SELECT para habilitar la edición en dbo.Users.',
+      },
+    }],
+    messages: [],
+    message: '1 fila(s).',
+    durationMs: 2,
+    rowCount: 1,
+  })
+  assert.match(missingPkHtml, /Incluye PK \(Id\) para editar/)
+  assert.match(missingPkHtml, /disabled=""/)
+})

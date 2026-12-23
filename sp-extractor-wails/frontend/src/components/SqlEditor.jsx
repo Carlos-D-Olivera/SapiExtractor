@@ -267,6 +267,7 @@ export default function SqlEditor({
   onRun,
   onAltF1,
   onSelectTop100,
+  onEditTableData,
   onOpenRelations,
   onOpenScripts,
   onGenerateScript,
@@ -315,6 +316,7 @@ export default function SqlEditor({
   const onRunRef = useRef(onRun)
   const onAltF1Ref = useRef(onAltF1)
   const onSelectTop100Ref = useRef(onSelectTop100)
+  const onEditTableDataRef = useRef(onEditTableData)
   const onOpenRelationsRef = useRef(onOpenRelations)
   const onOpenScriptsRef = useRef(onOpenScripts)
   const onGenerateScriptRef = useRef(onGenerateScript)
@@ -328,6 +330,7 @@ export default function SqlEditor({
   onRunRef.current = onRun
   onAltF1Ref.current = onAltF1
   onSelectTop100Ref.current = onSelectTop100
+  onEditTableDataRef.current = onEditTableData
   onOpenRelationsRef.current = onOpenRelations
   onOpenScriptsRef.current = onOpenScripts
   onGenerateScriptRef.current = onGenerateScript
@@ -708,6 +711,7 @@ export default function SqlEditor({
           onClose={() => setContextMenu(null)}
           onAltF1={(tbl) => onAltF1Ref.current?.(tbl)}
           onSelectTop100={(tbl) => onSelectTop100Ref.current?.(tbl)}
+          onEditTableData={onEditTableData ? (tbl) => onEditTableDataRef.current?.(tbl) : undefined}
           onOpenRelations={(tbl) => onOpenRelationsRef.current?.(tbl)}
           onOpenScripts={(tbl) => onOpenScriptsRef.current?.(tbl)}
           onGenerateScript={(tbl, scriptId) => onGenerateScriptRef.current?.(tbl, scriptId)}
