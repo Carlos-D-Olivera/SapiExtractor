@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { Scissors, ClipboardPaste, Eye, Table2, FileCode2, Network, Copy, Check, ChevronRight } from 'lucide-react'
+import { Scissors, ClipboardPaste, Eye, Table2, FileCode2, Network, Copy, Check, ChevronRight, Pencil } from 'lucide-react'
 import clsx from 'clsx'
 
 export default function SqlContextMenu({
@@ -10,6 +10,7 @@ export default function SqlContextMenu({
   onClose,
   onAltF1,
   onSelectTop100,
+  onEditTableData,
   onOpenRelations,
   onOpenScripts,
   onGenerateScript,
@@ -183,6 +184,24 @@ export default function SqlContextMenu({
           Ctrl+Shift+T
         </span>
       </button>
+
+      {/* 2b. Editar datos en grilla (primeras 100 filas) */}
+      {onEditTableData && (
+        <button
+          type="button"
+          disabled={!hasTarget}
+          onClick={handleAction(() => onEditTableData?.(target))}
+          className={clsx(
+            'w-full flex items-center gap-2.5 px-3 py-1.5 text-left transition-colors',
+            hasTarget
+              ? 'text-slate-200 hover:text-white hover:bg-brand-dark/40 cursor-pointer'
+              : 'text-slate-600 cursor-not-allowed'
+          )}
+        >
+          <Pencil className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+          <span className="flex-1 font-medium">Editar datos (100 filas)</span>
+        </button>
+      )}
 
       {/* 3. Generar Scripts (Submenú con SELECT, INSERT, UPDATE, DDL) */}
       <div

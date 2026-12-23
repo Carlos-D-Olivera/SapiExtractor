@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react'
-import { Loader2, Search, CheckSquare, Square, Minus, ChevronUp, ChevronDown, Eye, Network, FileCode } from 'lucide-react'
+import { Loader2, Search, CheckSquare, Square, Minus, ChevronUp, ChevronDown, Eye, Network, FileCode, Pencil } from 'lucide-react'
 import clsx from 'clsx'
 
 export default function ObjectTable({
@@ -10,6 +10,7 @@ export default function ObjectTable({
   previewKey,
   onRelations,
   onScripts,
+  onEditData,
   search,
   onSearchChange,
   searching,
@@ -217,6 +218,15 @@ export default function ObjectTable({
                     {objType === 'COLUMN' ? (obj.parentName || '—') : (obj.schema || '—')}
                   </td>
                   <td className="w-10 px-3 py-2 whitespace-nowrap">
+                    {onEditData && (
+                      <button
+                        className="p-1 mr-1 rounded text-slate-500 hover:text-amber-300 hover:bg-amber-500/15 transition-colors"
+                        onClick={e => { e.stopPropagation(); onEditData(obj) }}
+                        title="Editar datos de la tabla en grilla"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     {onScripts && (
                       <button
                         className="p-1 mr-1 rounded text-slate-500 hover:text-brand-light hover:bg-brand-dark/30 transition-colors"

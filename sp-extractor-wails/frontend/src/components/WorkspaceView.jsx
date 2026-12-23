@@ -456,9 +456,26 @@ export default function WorkspaceView({
     }
   }
 
-  const openScriptInQuery = (sql, title) => {
-    setIncomingSql({ text: sql, title, nonce: Date.now() })
+  const openScriptInQuery = (sql, title, extra = {}) => {
+    setIncomingSql({ text: sql, title, nonce: Date.now(), ...extra })
     setView('query')
+  }
+
+  const openTableForEdit = (obj) => {
+    if (!obj || !connInfo) return
+    const dbType = connInfo.dbType
+    const quote = (id) => {
+      if (dbType === 'MYSQL') return '`' + String(id).replace(/`/g, '``') + '`'
+      if (dbType === 'POSTGRESQL') return '"' + String(id).replace(/"/g, '""') + '"'
+      return '[' + String(id).replace(/\]/g, ']]') + ']'
+    }
+    const qualified = obj.schema && dbType !== 'MYSQL'
+      ? `${quote(obj.schema)}.${quote(obj.name)}`
+      : quote(obj.name)
+    const sqlText = dbType === 'SQL_SERVER'
+      ? `SELECT TOP 100 *\nFROM ${qualified};`
+      : `SELECT *\nFROM ${qualified}\nLIMIT 100;`
+    openScriptInQuery(sqlText, `Editar ${obj.name}`, { autoRun: true, autoEdit: true })
   }
 
   const resolveTableOrObject = async (tableRef) => {
@@ -942,6 +959,7 @@ export default function WorkspaceView({
                       filteredCount={filteredCount}
                       onRelations={objType === 'TABLE' ? setRelationsObj : undefined}
                       onScripts={objType === 'TABLE' ? setScriptsObj : undefined}
+                      onEditData={objType === 'TABLE' ? openTableForEdit : undefined}
                       previewKey={previewObj ? objKey(previewObj) : ''}
                       objType={objType}
                       onSelectAllServer={handleSelectAllServer}

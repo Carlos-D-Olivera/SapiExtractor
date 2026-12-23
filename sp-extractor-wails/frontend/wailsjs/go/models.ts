@@ -847,6 +847,227 @@ export namespace debug {
 
 }
 
+export namespace gridedit {
+	
+	export class CellValue {
+	    column: string;
+	    value?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CellValue(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.column = source["column"];
+	        this.value = source["value"];
+	    }
+	}
+	export class RowUpdate {
+	    rowIndex: number;
+	    keys: CellValue[];
+	    changes: CellValue[];
+	
+	    static createFrom(source: any = {}) {
+	        return new RowUpdate(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.rowIndex = source["rowIndex"];
+	        this.keys = this.convertValues(source["keys"], CellValue);
+	        this.changes = this.convertValues(source["changes"], CellValue);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class ApplyRequest {
+	    schema: string;
+	    table: string;
+	    rows: RowUpdate[];
+	    selectColumns?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ApplyRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.schema = source["schema"];
+	        this.table = source["table"];
+	        this.rows = this.convertValues(source["rows"], RowUpdate);
+	        this.selectColumns = source["selectColumns"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class RefreshedRow {
+	    rowIndex: number;
+	    values: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new RefreshedRow(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.rowIndex = source["rowIndex"];
+	        this.values = source["values"];
+	    }
+	}
+	export class ApplyResponse {
+	    applied: boolean;
+	    updatedRows: number;
+	    durationMs: number;
+	    statements?: string[];
+	    refreshed?: RefreshedRow[];
+	    error?: string;
+	    errorRow: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ApplyResponse(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.applied = source["applied"];
+	        this.updatedRows = source["updatedRows"];
+	        this.durationMs = source["durationMs"];
+	        this.statements = source["statements"];
+	        this.refreshed = this.convertValues(source["refreshed"], RefreshedRow);
+	        this.error = source["error"];
+	        this.errorRow = source["errorRow"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class ColumnEditMeta {
+	    index: number;
+	    resultName: string;
+	    sourceColumn?: string;
+	    dataType?: string;
+	    nullable: boolean;
+	    isKey: boolean;
+	    editable: boolean;
+	    readOnlyReason?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ColumnEditMeta(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.index = source["index"];
+	        this.resultName = source["resultName"];
+	        this.sourceColumn = source["sourceColumn"];
+	        this.dataType = source["dataType"];
+	        this.nullable = source["nullable"];
+	        this.isKey = source["isKey"];
+	        this.editable = source["editable"];
+	        this.readOnlyReason = source["readOnlyReason"];
+	    }
+	}
+	export class EditMeta {
+	    editable: boolean;
+	    reason?: string;
+	    schema?: string;
+	    table?: string;
+	    keyKind?: string;
+	    keyName?: string;
+	    keyColumns?: string[];
+	    keyColumnIndices?: number[];
+	    missingKeyColumns?: string[];
+	    columns?: ColumnEditMeta[];
+	
+	    static createFrom(source: any = {}) {
+	        return new EditMeta(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.editable = source["editable"];
+	        this.reason = source["reason"];
+	        this.schema = source["schema"];
+	        this.table = source["table"];
+	        this.keyKind = source["keyKind"];
+	        this.keyName = source["keyName"];
+	        this.keyColumns = source["keyColumns"];
+	        this.keyColumnIndices = source["keyColumnIndices"];
+	        this.missingKeyColumns = source["missingKeyColumns"];
+	        this.columns = this.convertValues(source["columns"], ColumnEditMeta);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+
+}
+
 export namespace main {
 	
 	export class CompareRequest {
@@ -966,6 +1187,7 @@ export namespace main {
 	    types: string[];
 	    rows: string[][];
 	    truncated: boolean;
+	    editMeta?: gridedit.EditMeta;
 	
 	    static createFrom(source: any = {}) {
 	        return new ResultSet(source);
@@ -977,7 +1199,26 @@ export namespace main {
 	        this.types = source["types"];
 	        this.rows = source["rows"];
 	        this.truncated = source["truncated"];
+	        this.editMeta = this.convertValues(source["editMeta"], gridedit.EditMeta);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class QueryResponse {
 	    sets: ResultSet[];

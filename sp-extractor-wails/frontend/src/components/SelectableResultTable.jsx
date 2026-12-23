@@ -10,9 +10,23 @@ import {
   forwardRef,
   memo,
 } from 'react'
+import { createPortal } from 'react-dom'
+import { KeyRound, Lock } from 'lucide-react'
 import clsx from 'clsx'
 import { detectType } from '../utils/structured'
 import { writeClipboardText } from '../utils/editorClipboard'
+import {
+  parseSqlDbxInput,
+  formatCellForEditor,
+  hasPendingCell,
+  hasPendingRow,
+  getEffectiveCellValue,
+  buildEffectiveRows,
+  formatCellValuePreview,
+  isMultilineOrLongValue,
+  isStringLikeColumnType,
+  findNextEditableCell,
+} from '../utils/gridEditing'
 import {
   cellText,
   createEmptySelection,
@@ -108,6 +122,14 @@ const ResultTableContent = memo(function ResultTableContent({
   fontSize,
   clipValues,
   hasOpenCell,
+  editMode,
+  editMeta,
+  pendingEdits,
+  errorRow,
+  editingCell,
+  onEditingValueChange,
+  onEditingCommit,
+  onEditingCancel,
   tableClassName,
   headerCellClassName,
   cellPaddingClassName,
@@ -125,12 +147,14 @@ const ResultTableContent = memo(function ResultTableContent({
   onTablePointerDown,
   onTablePointerMove,
   onTableClick,
+  onTableDoubleClick,
   onTableContextMenu,
 }) {
   const rowCount = rows.length
   const colCount = columns.length
   const topPad = isVirtualized && startRow > 0 ? startRow * rowHeight : 0
   const bottomPad = isVirtualized && endRow < rowCount ? (rowCount - endRow) * rowHeight : 0
+  const editCols = editMode ? (editMeta?.columns || EMPTY_ARRAY) : EMPTY_ARRAY
 
   const renderedRows = []
   const sliceStart = isVirtualized ? startRow : 0
@@ -138,26 +162,64 @@ const ResultTableContent = memo(function ResultTableContent({
 
   for (let r = sliceStart; r < sliceEnd; r += 1) {
     const row = rows[r]
+    const rowDirty = editMode && hasPendingRow(pendingEdits, r)
+    const rowHasError = editMode && errorRow === r
     renderedRows.push(
       <tr
         key={r}
         data-grid-row={r}
         className={clsx(
           r % 2 === 0 ? evenRowClass : rowStripeClass,
-          'hover:bg-surface-700/30'
+          'hover:bg-surface-700/30',
+          rowHasError && 'result-grid-row-error'
         )}
       >
         <td
           data-grid-row={r}
           data-grid-row-header="1"
-          className="px-2 py-1 text-right text-slate-500 font-mono border-r border-surface-700/60 hover:text-slate-200"
-          title="Clic o arrastra para seleccionar fila(s) · Ctrl+Clic para sumar o quitar filas"
+          className={clsx(
+            'px-2 py-1 text-right text-slate-500 font-mono border-r border-surface-700/60 hover:text-slate-200',
+            rowDirty && 'result-grid-row-header-dirty'
+          )}
+          title={
+            rowHasError
+              ? 'Esta fila produjo un error al guardar'
+              : rowDirty
+              ? 'Fila con cambios pendientes · clic derecho para revertir'
+              : 'Clic o arrastra para seleccionar fila(s) · Ctrl+Clic para sumar o quitar filas'
+          }
         >
           {r + 1}
         </td>
-        {row.map((cell, c) => {
+        {row.map((origCell, c) => {
           const isLast = c === colCount - 1
+          const colMeta = editMode ? editCols[c] : null
+          const isDirty = editMode && hasPendingCell(pendingEdits, r, c)
+          const cell = isDirty ? pendingEdits[r][c] : origCell
+          const isInlineEditing =
+            editMode &&
+            editingCell &&
+            !editingCell.multiline &&
+            editingCell.r === r &&
+            editingCell.c === c
+          const isReadOnlyInEdit = editMode && colMeta && !colMeta.editable
           const structured = hasOpenCell ? detectType(cell, types[c]) : null
+
+          let cellTitle
+          if (isDirty) {
+            cellTitle = `Modificada · Original: ${formatCellValuePreview(origCell)} → Nuevo: ${formatCellValuePreview(cell)}`
+          } else if (isReadOnlyInEdit) {
+            cellTitle = `Solo lectura: ${colMeta.readOnlyReason || 'columna no editable'}`
+          } else if (structured && !editMode) {
+            cellTitle = `Clic para ver como ${structured.toUpperCase()} · Ctrl+Clic o arrastra para seleccionar`
+          } else if (structured && editMode) {
+            cellTitle = `Doble clic o F2 para editar · Clic derecho para ver como ${structured.toUpperCase()}`
+          } else if (clipValues && typeof cell === 'string' && cell.length > MAX_CELL_CHARS) {
+            cellTitle = `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
+          } else if (editMode && colMeta?.editable) {
+            cellTitle = 'Doble clic o F2 para editar · Vacío = NULL · \'\' = vacío'
+          }
+
           return (
             <td
               key={c}
@@ -168,19 +230,29 @@ const ResultTableContent = memo(function ResultTableContent({
                 cellPaddingClassName,
                 'font-mono whitespace-nowrap align-top',
                 isLast ? 'border-r-0' : 'border-r border-surface-700/60',
-                structured
+                isInlineEditing
+                  ? 'result-grid-cell-editing'
+                  : isDirty
+                  ? 'result-grid-cell-dirty'
+                  : isReadOnlyInEdit
+                  ? 'result-grid-cell-readonly'
+                  : structured && !editMode
                   ? 'max-w-[320px] overflow-hidden text-ellipsis text-sky-300 hover:bg-sky-500/10 underline decoration-dotted underline-offset-2'
-                  : 'text-slate-200'
+                  : 'text-slate-200',
+                editMode && colMeta?.editable && !isInlineEditing && 'cursor-text'
               )}
-              title={
-                structured
-                  ? `Clic para ver como ${structured.toUpperCase()} · Ctrl+Clic o arrastra para seleccionar`
-                  : clipValues && typeof cell === 'string' && cell.length > MAX_CELL_CHARS
-                  ? `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
-                  : undefined
-              }
+              title={cellTitle}
             >
-              {cell === null ? (
+              {isInlineEditing ? (
+                <InlineCellInput
+                  value={editingCell.value}
+                  selectAll={editingCell.selectAll}
+                  fontSize={fontSize}
+                  onChange={onEditingValueChange}
+                  onCommit={onEditingCommit}
+                  onCancel={onEditingCancel}
+                />
+              ) : cell === null ? (
                 <span className="result-grid-null text-slate-500 italic">NULL</span>
               ) : cell === '' ? (
                 <span className="result-grid-null text-slate-500 italic">(vacío)</span>
@@ -205,6 +277,7 @@ const ResultTableContent = memo(function ResultTableContent({
       onPointerDown={onTablePointerDown}
       onPointerMove={onTablePointerMove}
       onClick={onTableClick}
+      onDoubleClick={onTableDoubleClick}
       onContextMenu={onTableContextMenu}
       className={clsx('border-collapse min-w-full cursor-default', tableClassName)}
       style={fontSize ? { fontSize: `${fontSize}px` } : undefined}
@@ -223,6 +296,15 @@ const ResultTableContent = memo(function ResultTableContent({
           </th>
           {columns.map((c, i) => {
             const isLast = i === colCount - 1
+            const colMeta = editMode ? editCols[i] : null
+            const headerTitle = colMeta
+              ? [
+                  colMeta.sourceColumn && colMeta.sourceColumn !== c ? `Columna origen: ${colMeta.sourceColumn}` : c,
+                  colMeta.dataType ? `Tipo: ${colMeta.dataType}` : null,
+                  colMeta.isKey ? 'Llave identificadora (WHERE)' : null,
+                  colMeta.editable ? (colMeta.nullable ? 'Editable (admite NULL)' : 'Editable (NOT NULL)') : `Solo lectura: ${colMeta.readOnlyReason || 'no editable'}`,
+                ].filter(Boolean).join(' · ')
+              : 'Clic o arrastra para seleccionar columna · Ctrl+Clic para combinar'
             return (
               <th
                 key={i}
@@ -234,9 +316,17 @@ const ResultTableContent = memo(function ResultTableContent({
                   isLast ? 'w-full border-r-0' : 'border-r border-surface-600/80'
                 )}
                 style={colMinCh ? { minWidth: `${colMinCh[i]}ch` } : undefined}
-                title="Clic o arrastra para seleccionar columna · Ctrl+Clic para combinar"
+                title={headerTitle}
               >
-                {c}
+                <span className="inline-flex items-center gap-1.5">
+                  {colMeta?.isKey && (
+                    <KeyRound className="w-3 h-3 text-amber-400 flex-shrink-0" aria-label="Llave" />
+                  )}
+                  {colMeta && !colMeta.editable && (
+                    <Lock className="w-3 h-3 text-slate-500 flex-shrink-0" aria-label="Solo lectura" />
+                  )}
+                  <span>{c}</span>
+                </span>
               </th>
             )
           })}
@@ -269,6 +359,123 @@ const ResultTableContent = memo(function ResultTableContent({
   )
 })
 
+function InlineCellInput({ value, selectAll, fontSize, onChange, onCommit, onCancel }) {
+  const inputRef = useRef(null)
+
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    if (selectAll) {
+      el.select()
+    } else {
+      const len = el.value.length
+      el.setSelectionRange(len, len)
+    }
+  }, [selectAll])
+
+  return (
+    <input
+      ref={inputRef}
+      type="text"
+      data-grid-editor="1"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        e.stopPropagation()
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          onCommit({ move: 'down' })
+        } else if (e.key === 'Tab') {
+          e.preventDefault()
+          onCommit({ move: e.shiftKey ? 'prev' : 'next' })
+        } else if (e.key === 'Escape') {
+          e.preventDefault()
+          onCancel()
+        }
+      }}
+      onBlur={() => onCommit({ move: null })}
+      className="w-full min-w-[8ch] bg-transparent text-white font-mono outline-none px-2.5 py-0.5 select-text"
+      style={fontSize ? { fontSize: `${fontSize}px`, lineHeight: '1.35' } : undefined}
+      placeholder="NULL ('' = vacío)"
+      spellCheck={false}
+      autoComplete="off"
+    />
+  )
+}
+
+function MultilineCellPopover({ value, anchorRect, colName, nullable, fontSize, onChange, onCommit, onCancel }) {
+  const taRef = useRef(null)
+
+  useEffect(() => {
+    const el = taRef.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.select()
+  }, [])
+
+  const width = Math.min(520, Math.max(320, (anchorRect?.width || 320) + 40))
+  const height = 210
+  const left = Math.min(Math.max(8, anchorRect?.left || 40), Math.max(8, (window.innerWidth || 1200) - width - 12))
+  const top = Math.min(Math.max(8, anchorRect?.top || 40), Math.max(8, (window.innerHeight || 800) - height - 12))
+
+  return createPortal(
+    <div
+      data-grid-editor="1"
+      className="fixed z-50 rounded-xl border border-amber-400/60 bg-surface-900 shadow-2xl shadow-black/70 flex flex-col overflow-hidden"
+      style={{ top, left, width }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-surface-700 bg-surface-800/80 text-[11px] text-slate-300 select-none">
+        <span className="font-mono font-semibold text-amber-300 truncate">{colName}</span>
+        <span className="text-[10px] text-slate-400">
+          {nullable ? "Vacío = NULL · '' = vacío" : "NOT NULL · '' = vacío"}
+        </span>
+      </div>
+      <textarea
+        ref={taRef}
+        data-grid-editor="1"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          e.stopPropagation()
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            onCancel()
+          } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault()
+            onCommit({ move: null })
+          }
+        }}
+        rows={6}
+        spellCheck={false}
+        className="w-full p-2.5 bg-[#0b111d] text-slate-100 font-mono outline-none resize-y select-text"
+        style={fontSize ? { fontSize: `${fontSize}px`, minHeight: 120 } : { minHeight: 120 }}
+      />
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-t border-surface-700 bg-surface-800/60 text-[11px]">
+        <span className="text-[10px] text-slate-500">Ctrl+Enter aplica · Esc cancela</span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-2 py-0.5 rounded border border-surface-600 text-slate-300 hover:text-white hover:bg-surface-700/60"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            onClick={() => onCommit({ move: null })}
+            className="px-2.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 text-amber-200 hover:bg-amber-500/30 font-medium"
+          >
+            Aplicar
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  )
+}
+
 const SelectableResultTable = forwardRef(function SelectableResultTable(
   {
     columns = EMPTY_ARRAY,
@@ -278,6 +485,15 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     height = null,
     maxHeight = '45vh',
     clipValues = false,
+    datasetKey,
+    editMode = false,
+    editMeta = null,
+    pendingEdits = null,
+    errorRow = -1,
+    onCellChange,
+    onRevertCell,
+    onRevertRow,
+    onEditNotice,
     onOpenCell,
     onCopyFeedback,
     onSelectionChange,
@@ -325,6 +541,10 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
   const menuOpenRef = useRef(false)
   menuOpenRef.current = Boolean(menu)
 
+  const [editingCell, setEditingCell] = useState(null) // { r, c, value, selectAll, multiline, anchorRect }
+  const editingCellRef = useRef(null)
+  editingCellRef.current = editingCell
+
   const localScrollRef = useRef(null)
   const containerRef = scrollRef || localScrollRef
   const tableElRef = useRef(null)
@@ -335,6 +555,19 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
   onCopyFeedbackRef.current = onCopyFeedback
   const onSelectionChangeRef = useRef(onSelectionChange)
   onSelectionChangeRef.current = onSelectionChange
+  const onCellChangeRef = useRef(onCellChange)
+  onCellChangeRef.current = onCellChange
+  const onRevertCellRef = useRef(onRevertCell)
+  onRevertCellRef.current = onRevertCell
+  const onRevertRowRef = useRef(onRevertRow)
+  onRevertRowRef.current = onRevertRow
+  const onEditNoticeRef = useRef(onEditNotice)
+  onEditNoticeRef.current = onEditNotice
+
+  const effectiveRows = useMemo(
+    () => (editMode && pendingEdits ? buildEffectiveRows(rows, pendingEdits) : rows),
+    [editMode, rows, pendingEdits]
+  )
 
   const colMinCh = useMemo(
     () => (isVirtualized ? estimateColumnMinCh(columns, rows, clipValues) : null),
@@ -563,11 +796,24 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     notifySummary(true)
   }, [syncSelectionDom, notifySummary])
 
-  // Reset scroll, virtual window and selection when result data changes.
+  // Close inline editor whenever editMode is turned off.
+  useEffect(() => {
+    if (!editMode && editingCellRef.current) {
+      editingCellRef.current = null
+      setEditingCell(null)
+    }
+  }, [editMode])
+
+  // Reset scroll, virtual window and selection when a new result dataset loads.
+  // When datasetKey is provided, in-place row updates (e.g. after saving grid edits)
+  // preserve scroll position and selection instead of jumping to the top.
+  const resetToken = datasetKey !== undefined ? datasetKey : rows
   useEffect(() => {
     selectionRef.current = createEmptySelection()
     dragRef.current = null
     lastDragTargetRef.current = null
+    editingCellRef.current = null
+    setEditingCell(null)
     setIsDragging(false)
     setMenu(null)
     hasActiveSelectionRef.current = false
@@ -584,7 +830,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       start: 0,
       end: rowCount > VIRTUALIZE_THRESHOLD ? Math.min(rowCount, 60) : rowCount,
     })
-  }, [rows, columns, rowCount, containerRef])
+  }, [resetToken, columns, containerRef])
 
   const copyText = useCallback(async (text, feedback) => {
     if (text === null || text === undefined) return false
@@ -602,19 +848,19 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       const cur = selectionRef.current
       const curSummary = getSelectionSummary(cur, rowCount, colCount)
       if (curSummary.cellCount === 0) return false
-      const text = formatSelectionText(cur, columns, rows, { includeHeaders })
+      const text = formatSelectionText(cur, columns, effectiveRows, { includeHeaders })
       const baseFeedback = formatCopiedFeedback(curSummary)
       const feedback = includeHeaders ? `${baseFeedback} (con encabezados)` : baseFeedback
       return copyText(text, feedback)
     },
-    [columns, rows, rowCount, colCount, copyText]
+    [columns, effectiveRows, rowCount, colCount, copyText]
   )
 
   const copyAll = useCallback(async () => {
     if (colCount === 0) return false
-    const text = formatAllText(columns, rows)
+    const text = formatAllText(columns, effectiveRows)
     return copyText(text, `Tabla copiada (${rowCount} fila${rowCount === 1 ? '' : 's'})`)
-  }, [columns, rows, rowCount, colCount, copyText])
+  }, [columns, effectiveRows, rowCount, colCount, copyText])
 
   useImperativeHandle(
     ref,
@@ -638,6 +884,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       if (containerRef.current?.contains(node)) return true
       if (menuRef.current?.contains(node)) return true
       if (typeof Element !== 'undefined' && node instanceof Element) {
+        if (node.closest('[data-grid-editor="1"]')) return true
         if (node.closest(`[data-grid-keep-selection="${effectiveGridId}"]`)) return true
       }
       return false
@@ -645,15 +892,135 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     [containerRef, effectiveGridId]
   )
 
+  const focusContainer = useCallback(() => {
+    containerRef.current?.focus({ preventScroll: true })
+  }, [containerRef])
+
+  const scrollCellIntoView = useCallback(
+    (r, c) => {
+      const container = containerRef.current
+      if (!container) return
+      const el = container.querySelector(`td[data-grid-row="${r}"][data-grid-col="${c}"]`)
+      if (el) {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        return
+      }
+      if (isVirtualized) {
+        const headerH = tableElRef.current?.tHead?.getBoundingClientRect().height || 26
+        const targetTop = r * rowHeight
+        const targetBottom = targetTop + rowHeight
+        const viewTop = container.scrollTop
+        const viewBottom = viewTop + Math.max(40, container.clientHeight - headerH)
+        if (targetTop < viewTop) {
+          container.scrollTop = targetTop
+        } else if (targetBottom > viewBottom) {
+          container.scrollTop = Math.max(0, targetBottom - (container.clientHeight - headerH))
+        }
+      }
+    },
+    [containerRef, isVirtualized, rowHeight]
+  )
+
+  const startEditingCell = useCallback(
+    (r, c, initialOverride = null) => {
+      if (!editMode || !editMeta?.editable) return false
+      if (r < 0 || r >= rowCount || c < 0 || c >= colCount) return false
+      const colMeta = editMeta.columns?.[c]
+      if (!colMeta || !colMeta.editable) {
+        onEditNoticeRef.current?.(colMeta?.readOnlyReason || 'Esta columna es de solo lectura')
+        return false
+      }
+
+      const curVal = getEffectiveCellValue(rows, pendingEdits, r, c)
+      const value = initialOverride !== null ? initialOverride : formatCellForEditor(curVal)
+      const multiline = initialOverride === null && isMultilineOrLongValue(curVal)
+      let anchorRect = null
+      if (multiline && containerRef.current) {
+        const td = containerRef.current.querySelector(`td[data-grid-row="${r}"][data-grid-col="${c}"]`)
+        if (td) anchorRect = td.getBoundingClientRect()
+      }
+
+      selectionRef.current = selectSingleCell(r, c, rowCount, colCount)
+      syncSelectionDom()
+      notifySummary()
+
+      const nextEdit = { r, c, value, selectAll: initialOverride === null, multiline, anchorRect }
+      editingCellRef.current = nextEdit
+      setEditingCell(nextEdit)
+      return true
+    },
+    [editMode, editMeta, rowCount, colCount, rows, pendingEdits, containerRef, syncSelectionDom, notifySummary]
+  )
+
+  const commitEditingCell = useCallback(
+    ({ move = null } = {}) => {
+      const cur = editingCellRef.current
+      if (!cur) return
+      editingCellRef.current = null
+      setEditingCell(null)
+
+      const colMeta = editMeta?.columns?.[cur.c] || null
+      const parsed = parseSqlDbxInput(cur.value, colMeta)
+      if (parsed.notNullError) {
+        onEditNoticeRef.current?.(`La columna "${columns[cur.c]}" no admite NULL. Escribe '' para cadena vacía.`)
+      } else {
+        onCellChangeRef.current?.(cur.r, cur.c, parsed.value)
+      }
+
+      if (move === 'down') {
+        const nextR = Math.min(rowCount - 1, cur.r + 1)
+        selectionRef.current = selectSingleCell(nextR, cur.c, rowCount, colCount)
+        syncSelectionDom()
+        notifySummary()
+        scrollCellIntoView(nextR, cur.c)
+        focusContainer()
+      } else if (move === 'next' || move === 'prev') {
+        const target = findNextEditableCell(editMeta, rowCount, cur.r, cur.c, move === 'next' ? 1 : -1)
+        if (target) {
+          selectionRef.current = selectSingleCell(target.r, target.c, rowCount, colCount)
+          syncSelectionDom()
+          notifySummary()
+          scrollCellIntoView(target.r, target.c)
+        }
+        focusContainer()
+      } else if (move === 'stay') {
+        focusContainer()
+      }
+    },
+    [editMeta, columns, rowCount, colCount, syncSelectionDom, notifySummary, scrollCellIntoView, focusContainer]
+  )
+
+  const cancelEditingCell = useCallback(() => {
+    if (!editingCellRef.current) return
+    editingCellRef.current = null
+    setEditingCell(null)
+    focusContainer()
+  }, [focusContainer])
+
+  const handleEditingValueChange = useCallback((nextValue) => {
+    setEditingCell(prev => {
+      if (!prev) return prev
+      const updated = { ...prev, value: nextValue }
+      editingCellRef.current = updated
+      return updated
+    })
+  }, [])
+
   // Clear selection immediately when clicking outside the grid or when the window loses focus.
   useEffect(() => {
-    if (!hasActiveSelection && !menu) return
+    if (!hasActiveSelection && !menu && !editingCell) return
 
     const onDocPointerDown = (e) => {
       if (isWithinGridControl(e.target)) return
+      if (editingCellRef.current) {
+        commitEditingCell({ move: null })
+      }
       clearSelection()
     }
     const onWindowBlur = () => {
+      if (editingCellRef.current) {
+        commitEditingCell({ move: null })
+      }
       clearSelection()
     }
     const onDocKeyDown = (e) => {
@@ -671,11 +1038,11 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('keydown', onDocKeyDown)
     }
-  }, [hasActiveSelection, menu, isWithinGridControl, clearSelection, containerRef])
+  }, [hasActiveSelection, menu, editingCell, isWithinGridControl, clearSelection, commitEditingCell, containerRef])
 
   const handleContainerBlur = useCallback(
     (e) => {
-      if (dragRef.current || menuOpenRef.current) return
+      if (dragRef.current || menuOpenRef.current || editingCellRef.current) return
       const nextTarget = e.relatedTarget
       if (nextTarget && isWithinGridControl(nextTarget)) return
       clearSelection()
@@ -841,13 +1208,13 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     }
   }, [isDragging, containerRef, extendDragToTarget, syncSelectionDom, notifySummary])
 
-  const focusContainer = useCallback(() => {
-    containerRef.current?.focus({ preventScroll: true })
-  }, [containerRef])
-
   // Delegated pointerdown handler for corner #, column headers, row headers and data cells.
   const handleTablePointerDown = useCallback(
     (e) => {
+      if (e.target instanceof Element && e.target.closest('[data-grid-editor="1"]')) return
+      if (editingCellRef.current) {
+        commitEditingCell({ move: null })
+      }
       if (e.button !== 0 || rowCount === 0 || colCount === 0) return
       const target = e.target instanceof Element
         ? e.target.closest('td[data-grid-row], th[data-grid-col-header], th[data-grid-corner]')
@@ -857,7 +1224,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       const isCorner = target.hasAttribute('data-grid-corner')
       const isColHeader = target.hasAttribute('data-grid-col-header')
       const isRowHeader = target.hasAttribute('data-grid-row-header')
-      const isStructured = Boolean(target.getAttribute('data-structured'))
+      const isStructured = !editMode && Boolean(target.getAttribute('data-structured'))
       const ctrlKey = e.ctrlKey || e.metaKey
       const shiftKey = e.shiftKey
 
@@ -902,7 +1269,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       }
       if (result.drag) setIsDragging(true)
     },
-    [rowCount, colCount, focusContainer, syncSelectionDom, notifySummary]
+    [editMode, rowCount, colCount, focusContainer, syncSelectionDom, notifySummary, commitEditingCell]
   )
 
   // Delegated pointermove handler (no-op unless dragging; O(1) when hovering inside same cell).
@@ -933,6 +1300,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
   // Delegated click handler for opening JSON/XML structured viewer on plain single clicks.
   const handleTableClick = useCallback(
     (e) => {
+      if (editMode) return
       if (!onOpenCellRef.current) return
       if (e.ctrlKey || e.metaKey || e.shiftKey || didDragRef.current) return
       const target = e.target instanceof Element ? e.target.closest('td[data-structured]') : null
@@ -941,14 +1309,30 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       const r = Number(target.getAttribute('data-grid-row'))
       const c = Number(target.getAttribute('data-grid-col'))
       if (!hint || Number.isNaN(r) || Number.isNaN(c)) return
-      const cell = rows[r]?.[c]
+      const cell = effectiveRows[r]?.[c]
       onOpenCellRef.current({
         value: cell,
         hint,
         subtitle: `${columns[c]} · fila ${r + 1}`,
       })
     },
-    [columns, rows]
+    [editMode, columns, effectiveRows]
+  )
+
+  // Delegated double-click handler for inline editing when editMode is enabled.
+  const handleTableDoubleClick = useCallback(
+    (e) => {
+      if (!editMode) return
+      if (e.target instanceof Element && e.target.closest('[data-grid-editor="1"]')) return
+      const target = e.target instanceof Element ? e.target.closest('td[data-grid-row][data-grid-col]') : null
+      if (!target) return
+      const r = Number(target.getAttribute('data-grid-row'))
+      const c = Number(target.getAttribute('data-grid-col'))
+      if (Number.isNaN(r) || Number.isNaN(c)) return
+      e.preventDefault()
+      startEditingCell(r, c)
+    },
+    [editMode, startEditingCell]
   )
 
   const clampMenuPosition = (x, y) => {
@@ -1006,33 +1390,46 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     [rowCount, colCount, focusContainer, syncSelectionDom, notifySummary]
   )
 
-  const scrollCellIntoView = useCallback(
-    (r, c) => {
-      const container = containerRef.current
-      if (!container) return
-      const el = container.querySelector(`td[data-grid-row="${r}"][data-grid-col="${c}"]`)
-      if (el) {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-        return
-      }
-      if (isVirtualized) {
-        const headerH = tableElRef.current?.tHead?.getBoundingClientRect().height || 26
-        const targetTop = r * rowHeight
-        const targetBottom = targetTop + rowHeight
-        const viewTop = container.scrollTop
-        const viewBottom = viewTop + Math.max(40, container.clientHeight - headerH)
-        if (targetTop < viewTop) {
-          container.scrollTop = targetTop
-        } else if (targetBottom > viewBottom) {
-          container.scrollTop = Math.max(0, targetBottom - (container.clientHeight - headerH))
+  const handleKeyDown = (e) => {
+    if (e.target instanceof Element && e.target.closest('[data-grid-editor="1"]')) return
+    const mod = e.ctrlKey || e.metaKey
+
+    if (editMode && !mod && !e.altKey && rowCount > 0 && colCount > 0) {
+      const focus = selectionRef.current?.focus
+      if (focus) {
+        if (e.key === 'F2' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault()
+          e.stopPropagation()
+          startEditingCell(focus.r, focus.c)
+          return
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          const colMeta = editMeta?.columns?.[focus.c]
+          if (colMeta?.editable) {
+            e.preventDefault()
+            e.stopPropagation()
+            if (colMeta.nullable) {
+              onCellChangeRef.current?.(focus.r, focus.c, null)
+            } else {
+              onEditNoticeRef.current?.(`La columna "${columns[focus.c]}" no admite NULL. Escribe '' para cadena vacía.`)
+            }
+          } else if (colMeta) {
+            e.preventDefault()
+            onEditNoticeRef.current?.(colMeta.readOnlyReason || 'Esta columna es de solo lectura')
+          }
+          return
+        }
+        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          const curSummary = getSelectionSummary(selectionRef.current, rowCount, colCount)
+          if (curSummary.isSingleCell) {
+            e.preventDefault()
+            e.stopPropagation()
+            startEditingCell(focus.r, focus.c, e.key)
+            return
+          }
         }
       }
-    },
-    [containerRef, isVirtualized, rowHeight]
-  )
-
-  const handleKeyDown = (e) => {
-    const mod = e.ctrlKey || e.metaKey
+    }
 
     if (mod && (e.key === 'c' || e.key === 'C')) {
       const curSummary = getSelectionSummary(selectionRef.current, rowCount, colCount)
@@ -1099,6 +1496,62 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     const selectedRows = menu.selectedRows || []
     const hasMultiSelection = menuSummary.cellCount > 1
 
+    if (editMode && editMeta?.editable && rowCount > 0) {
+      if (menu.target === 'cell') {
+        const colMeta = editMeta.columns?.[menu.c]
+        const cellDirty = hasPendingCell(pendingEdits, menu.r, menu.c)
+        const curVal = getEffectiveCellValue(rows, pendingEdits, menu.r, menu.c)
+        const structured = onOpenCellRef.current ? detectType(curVal, types[menu.c]) : null
+
+        if (colMeta?.editable) {
+          items.push({
+            label: 'Editar celda',
+            shortcut: 'F2',
+            fn: () => startEditingCell(menu.r, menu.c),
+            skipRefocus: true,
+          })
+          if (colMeta.nullable) {
+            items.push({
+              label: 'Establecer como NULL',
+              shortcut: 'Del',
+              fn: () => onCellChangeRef.current?.(menu.r, menu.c, null),
+            })
+          }
+          if (isStringLikeColumnType(colMeta.dataType)) {
+            items.push({
+              label: "Establecer cadena vacía ('')",
+              fn: () => onCellChangeRef.current?.(menu.r, menu.c, ''),
+            })
+          }
+          if (cellDirty) {
+            items.push({
+              label: 'Revertir celda',
+              fn: () => onRevertCellRef.current?.(menu.r, menu.c),
+            })
+          }
+        }
+        if (structured) {
+          items.push({
+            label: `Ver como ${structured.toUpperCase()}`,
+            fn: () => onOpenCellRef.current?.({
+              value: curVal,
+              hint: structured,
+              subtitle: `${columns[menu.c]} · fila ${menu.r + 1}`,
+            }),
+          })
+        }
+      }
+      if (menu.target !== 'col' && hasPendingRow(pendingEdits, menu.r)) {
+        items.push({
+          label: `Revertir cambios de fila ${menu.r + 1}`,
+          fn: () => onRevertRowRef.current?.(menu.r),
+        })
+      }
+      if (items.length > 0) {
+        items.push({ divider: true })
+      }
+    }
+
     if (hasMultiSelection) {
       const selDesc =
         menuSummary.fullRowCount > 0 && menuSummary.fullRowCount === menuSummary.rowCount
@@ -1119,7 +1572,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       items.push({
         label: 'Copiar celda',
         shortcut: 'Ctrl+C',
-        fn: () => copyText(cellText(rows[menu.r]?.[menu.c]), 'Celda copiada'),
+        fn: () => copyText(cellText(effectiveRows[menu.r]?.[menu.c]), 'Celda copiada'),
       })
     }
 
@@ -1129,7 +1582,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           label: `Copiar ${selectedRows.length} filas completas`,
           fn: () =>
             copyText(
-              formatRowsText(selectedRows, columns, rows, { includeHeaders: false }),
+              formatRowsText(selectedRows, columns, effectiveRows, { includeHeaders: false }),
               `${selectedRows.length} filas copiadas`
             ),
         })
@@ -1137,7 +1590,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           label: `Copiar ${selectedRows.length} filas con encabezados`,
           fn: () =>
             copyText(
-              formatRowsText(selectedRows, columns, rows, { includeHeaders: true }),
+              formatRowsText(selectedRows, columns, effectiveRows, { includeHeaders: true }),
               `${selectedRows.length} filas copiadas (con encabezados)`
             ),
         })
@@ -1146,7 +1599,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           label: 'Copiar fila',
           fn: () =>
             copyText(
-              formatRowsText([menu.r], columns, rows, { includeHeaders: false }),
+              formatRowsText([menu.r], columns, effectiveRows, { includeHeaders: false }),
               'Fila copiada'
             ),
         })
@@ -1154,7 +1607,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           label: 'Copiar fila con encabezados',
           fn: () =>
             copyText(
-              formatRowsText([menu.r], columns, rows, { includeHeaders: true }),
+              formatRowsText([menu.r], columns, effectiveRows, { includeHeaders: true }),
               'Fila copiada (con encabezados)'
             ),
         })
@@ -1166,7 +1619,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         label: 'Copiar columna',
         fn: () =>
           copyText(
-            formatColumnText(menu.c, columns, rows, { includeHeaders: false }),
+            formatColumnText(menu.c, columns, effectiveRows, { includeHeaders: false }),
             `Columna "${columns[menu.c]}" copiada`
           ),
       })
@@ -1174,7 +1627,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         label: 'Copiar columna con encabezado',
         fn: () =>
           copyText(
-            formatColumnText(menu.c, columns, rows, { includeHeaders: true }),
+            formatColumnText(menu.c, columns, effectiveRows, { includeHeaders: true }),
             `Columna "${columns[menu.c]}" copiada`
           ),
       })
@@ -1189,7 +1642,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     }
 
     return items
-  }, [menu, rowCount, colCount, columns, rows, copyCurrentSelection, copyText, copyAll])
+  }, [menu, editMode, editMeta, pendingEdits, types, rowCount, colCount, columns, rows, effectiveRows, copyCurrentSelection, copyText, copyAll, startEditingCell])
 
   return (
     <>
@@ -1199,7 +1652,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         onKeyDown={handleKeyDown}
         onBlur={handleContainerBlur}
         onScroll={handleScroll}
-        className={clsx(containerClassName, 'select-none')}
+        className={clsx(containerClassName, 'select-none', editMode && 'result-grid-editing-container')}
         style={height ? { height } : { maxHeight }}
       >
         <ResultTableContent
@@ -1209,6 +1662,14 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           fontSize={fontSize}
           clipValues={clipValues}
           hasOpenCell={Boolean(onOpenCell)}
+          editMode={editMode}
+          editMeta={editMeta}
+          pendingEdits={pendingEdits}
+          errorRow={errorRow}
+          editingCell={editingCell}
+          onEditingValueChange={handleEditingValueChange}
+          onEditingCommit={commitEditingCell}
+          onEditingCancel={cancelEditingCell}
           tableClassName={tableClassName}
           headerCellClassName={headerCellClassName}
           cellPaddingClassName={cellPaddingClassName}
@@ -1226,9 +1687,23 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
           onTablePointerDown={handleTablePointerDown}
           onTablePointerMove={handleTablePointerMove}
           onTableClick={handleTableClick}
+          onTableDoubleClick={handleTableDoubleClick}
           onTableContextMenu={handleTableContextMenu}
         />
       </div>
+
+      {editMode && editingCell?.multiline && (
+        <MultilineCellPopover
+          value={editingCell.value}
+          anchorRect={editingCell.anchorRect}
+          colName={columns[editingCell.c] || ''}
+          nullable={editMeta?.columns?.[editingCell.c]?.nullable !== false}
+          fontSize={fontSize}
+          onChange={handleEditingValueChange}
+          onCommit={commitEditingCell}
+          onCancel={cancelEditingCell}
+        />
+      )}
 
       {menu && menuItems.length > 0 && (
         <div
@@ -1248,7 +1723,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
                 onClick={() => {
                   item.fn()
                   setMenu(null)
-                  focusContainer()
+                  if (!item.skipRefocus) focusContainer()
                 }}
                 className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left text-slate-200 hover:text-white hover:bg-brand-dark/45 transition-colors"
               >
