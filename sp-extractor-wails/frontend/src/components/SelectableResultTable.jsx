@@ -1,4 +1,15 @@
-import { useState, useRef, useEffect, useCallback, useMemo, useImperativeHandle, forwardRef } from 'react'
+import {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  useImperativeHandle,
+  useId,
+  forwardRef,
+  memo,
+} from 'react'
 import clsx from 'clsx'
 import { detectType } from '../utils/structured'
 import { writeClipboardText } from '../utils/editorClipboard'
@@ -6,6 +17,7 @@ import {
   cellText,
   createEmptySelection,
   isCellSelected,
+  isAllSelectedFast,
   getRowSelectionState,
   getColSelectionState,
   startCellPointerSelection,
@@ -26,6 +38,8 @@ import {
   formatCopiedFeedback,
 } from '../utils/gridSelection'
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
 // A JSON / XML cell shows only its beginning on one line; the whole value opens in the viewer.
 const SUMMARY_CHARS = 100
 function summarize(value) {
@@ -41,16 +55,225 @@ function clip(value) {
   return value.length > MAX_CELL_CHARS ? `${value.slice(0, MAX_CELL_CHARS)}…` : value
 }
 
-const EDGE_SCROLL_ZONE = 28
+const VIRTUALIZE_THRESHOLD = 120
+const OVERSCAN_ROWS = 18
+const RECALC_MARGIN_ROWS = 6
+const EDGE_SCROLL_ZONE = 26
 const MAX_SCROLL_STEP = 18
 const MENU_EST_WIDTH = 240
 const MENU_EST_HEIGHT = 270
+const MAX_WIDTH_SCAN_ROWS = 4000
+
+const EMPTY_ARRAY = Object.freeze([])
+
+const EMPTY_SUMMARY = Object.freeze({
+  cellCount: 0,
+  rowCount: 0,
+  fullRowCount: 0,
+  isSingleCell: false,
+  singleCell: null,
+})
+
+function estimateColumnMinCh(columns, rows, clipValues) {
+  const colCount = columns.length
+  const rowCount = rows.length
+  const maxLens = columns.map(c => Math.min(36, Math.max(4, String(c ?? '').length)))
+  if (rowCount === 0 || colCount === 0) return maxLens.map(n => n + 3)
+
+  const stride = rowCount > MAX_WIDTH_SCAN_ROWS ? Math.ceil(rowCount / MAX_WIDTH_SCAN_ROWS) : 1
+  const cap = clipValues ? 36 : 42
+
+  for (let r = 0; r < rowCount; r += stride) {
+    const row = rows[r]
+    if (!row) continue
+    for (let c = 0; c < colCount; c += 1) {
+      const val = row[c]
+      if (val === null || val === undefined) {
+        if (maxLens[c] < 4) maxLens[c] = 4
+      } else {
+        const len = Math.min(cap, String(val).length)
+        if (len > maxLens[c]) maxLens[c] = len
+      }
+    }
+  }
+  return maxLens.map(n => n + 3)
+}
+
+// Purely static / virtual-windowed table body. Selection classes are patched directly
+// onto the DOM so clicking, dragging and Ctrl+Clicking trigger ZERO React re-renders.
+const ResultTableContent = memo(function ResultTableContent({
+  columns,
+  rows,
+  types,
+  fontSize,
+  clipValues,
+  hasOpenCell,
+  tableClassName,
+  headerCellClassName,
+  cellPaddingClassName,
+  rowNumberWidthClass,
+  emptyText,
+  emptyClassName,
+  rowStripeClass,
+  evenRowClass,
+  isVirtualized,
+  startRow,
+  endRow,
+  rowHeight,
+  colMinCh,
+  tableElRef,
+  onTablePointerDown,
+  onTablePointerMove,
+  onTableClick,
+  onTableContextMenu,
+}) {
+  const rowCount = rows.length
+  const colCount = columns.length
+  const topPad = isVirtualized && startRow > 0 ? startRow * rowHeight : 0
+  const bottomPad = isVirtualized && endRow < rowCount ? (rowCount - endRow) * rowHeight : 0
+
+  const renderedRows = []
+  const sliceStart = isVirtualized ? startRow : 0
+  const sliceEnd = isVirtualized ? endRow : rowCount
+
+  for (let r = sliceStart; r < sliceEnd; r += 1) {
+    const row = rows[r]
+    renderedRows.push(
+      <tr
+        key={r}
+        data-grid-row={r}
+        className={clsx(
+          r % 2 === 0 ? evenRowClass : rowStripeClass,
+          'hover:bg-surface-700/30'
+        )}
+      >
+        <td
+          data-grid-row={r}
+          data-grid-row-header="1"
+          className="px-2 py-1 text-right text-slate-500 font-mono border-r border-surface-700/60 hover:text-slate-200"
+          title="Clic o arrastra para seleccionar fila(s) · Ctrl+Clic para sumar o quitar filas"
+        >
+          {r + 1}
+        </td>
+        {row.map((cell, c) => {
+          const isLast = c === colCount - 1
+          const structured = hasOpenCell ? detectType(cell, types[c]) : null
+          return (
+            <td
+              key={c}
+              data-grid-row={r}
+              data-grid-col={c}
+              data-structured={structured || undefined}
+              className={clsx(
+                cellPaddingClassName,
+                'font-mono whitespace-nowrap align-top',
+                isLast ? 'border-r-0' : 'border-r border-surface-700/60',
+                structured
+                  ? 'max-w-[320px] overflow-hidden text-ellipsis text-sky-300 hover:bg-sky-500/10 underline decoration-dotted underline-offset-2'
+                  : 'text-slate-200'
+              )}
+              title={
+                structured
+                  ? `Clic para ver como ${structured.toUpperCase()} · Ctrl+Clic o arrastra para seleccionar`
+                  : clipValues && typeof cell === 'string' && cell.length > MAX_CELL_CHARS
+                  ? `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
+                  : undefined
+              }
+            >
+              {cell === null ? (
+                <span className="result-grid-null text-slate-500 italic">NULL</span>
+              ) : cell === '' ? (
+                <span className="result-grid-null text-slate-500 italic">(vacío)</span>
+              ) : structured ? (
+                summarize(cell)
+              ) : clipValues && typeof cell === 'string' ? (
+                clip(cell)
+              ) : (
+                cell
+              )}
+            </td>
+          )
+        })}
+      </tr>
+    )
+  }
+
+  return (
+    <table
+      ref={tableElRef}
+      onDragStart={(e) => e.preventDefault()}
+      onPointerDown={onTablePointerDown}
+      onPointerMove={onTablePointerMove}
+      onClick={onTableClick}
+      onContextMenu={onTableContextMenu}
+      className={clsx('border-collapse min-w-full cursor-default', tableClassName)}
+      style={fontSize ? { fontSize: `${fontSize}px` } : undefined}
+    >
+      <thead className="sticky top-0 z-10">
+        <tr className="bg-surface-700 border-b border-surface-600">
+          <th
+            data-grid-corner="1"
+            className={clsx(
+              'px-2 py-1.5 text-right text-slate-500 font-normal border-r border-surface-600/80 hover:text-slate-200',
+              rowNumberWidthClass
+            )}
+            title="Clic para seleccionar toda la tabla (Ctrl+A)"
+          >
+            #
+          </th>
+          {columns.map((c, i) => {
+            const isLast = i === colCount - 1
+            return (
+              <th
+                key={i}
+                data-grid-col={i}
+                data-grid-col-header="1"
+                className={clsx(
+                  headerCellClassName,
+                  'text-left font-medium text-slate-300 whitespace-nowrap hover:text-white',
+                  isLast ? 'w-full border-r-0' : 'border-r border-surface-600/80'
+                )}
+                style={colMinCh ? { minWidth: `${colMinCh[i]}ch` } : undefined}
+                title="Clic o arrastra para seleccionar columna · Ctrl+Clic para combinar"
+              >
+                {c}
+              </th>
+            )
+          })}
+        </tr>
+      </thead>
+      <tbody>
+        {rowCount === 0 ? (
+          <tr>
+            <td colSpan={colCount + 1} className={emptyClassName}>
+              {emptyText}
+            </td>
+          </tr>
+        ) : (
+          <>
+            {topPad > 0 && (
+              <tr aria-hidden="true" className="pointer-events-none">
+                <td colSpan={colCount + 1} style={{ height: `${topPad}px`, padding: 0, border: 0 }} />
+              </tr>
+            )}
+            {renderedRows}
+            {bottomPad > 0 && (
+              <tr aria-hidden="true" className="pointer-events-none">
+                <td colSpan={colCount + 1} style={{ height: `${bottomPad}px`, padding: 0, border: 0 }} />
+              </tr>
+            )}
+          </>
+        )}
+      </tbody>
+    </table>
+  )
+})
 
 const SelectableResultTable = forwardRef(function SelectableResultTable(
   {
-    columns = [],
-    rows = [],
-    types = [],
+    columns = EMPTY_ARRAY,
+    rows = EMPTY_ARRAY,
+    types = EMPTY_ARRAY,
     fontSize,
     height = null,
     maxHeight = '45vh',
@@ -58,6 +281,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     onOpenCell,
     onCopyFeedback,
     onSelectionChange,
+    gridId,
     containerClassName = 'overflow-auto rounded-xl border border-surface-600 outline-none',
     tableClassName = '',
     headerCellClassName = 'px-3 py-1.5',
@@ -71,51 +295,307 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
   },
   ref
 ) {
+  const autoId = useId()
+  const effectiveGridId = gridId || autoId
   const rowCount = rows.length
   const colCount = columns.length
+  const isVirtualized = rowCount > VIRTUALIZE_THRESHOLD
 
-  const [selection, setSelection] = useState(() => createEmptySelection())
-  const selectionRef = useRef(selection)
-  selectionRef.current = selection
+  const defaultRowHeight = Math.max(22, Math.round((fontSize || 12) * 1.45 + 9))
+  const [rowHeight, setRowHeight] = useState(defaultRowHeight)
+  const [viewportHeight, setViewportHeight] = useState(420)
+  const [visibleRange, setVisibleRange] = useState(() => ({
+    start: 0,
+    end: isVirtualized ? Math.min(rowCount, 60) : rowCount,
+  }))
+
+  const selectionRef = useRef(createEmptySelection())
+  const [hasActiveSelection, setHasActiveSelection] = useState(false)
+  const hasActiveSelectionRef = useRef(false)
+  const lastSummaryKeyRef = useRef('0:0:0')
 
   const [isDragging, setIsDragging] = useState(false)
   const dragRef = useRef(null)
   const didDragRef = useRef(false)
+  const lastDragTargetRef = useRef(null)
   const lastPointerRef = useRef({ x: 0, y: 0 })
 
-  const [menu, setMenu] = useState(null) // { x, y, r, c, target: 'cell'|'row'|'col' }
+  const [menu, setMenu] = useState(null) // { x, y, r, c, target: 'cell'|'row'|'col', summary, selectedRows }
+  const menuRef = useRef(null)
+  const menuOpenRef = useRef(false)
+  menuOpenRef.current = Boolean(menu)
+
   const localScrollRef = useRef(null)
   const containerRef = scrollRef || localScrollRef
+  const tableElRef = useRef(null)
 
-  // Clear selection whenever the underlying result dataset changes.
-  useEffect(() => {
-    setSelection(createEmptySelection())
-    setMenu(null)
-    dragRef.current = null
-    setIsDragging(false)
-  }, [rows, columns])
-
-  const summary = useMemo(
-    () => getSelectionSummary(selection, rowCount, colCount),
-    [selection, rowCount, colCount]
-  )
-
+  const onOpenCellRef = useRef(onOpenCell)
+  onOpenCellRef.current = onOpenCell
+  const onCopyFeedbackRef = useRef(onCopyFeedback)
+  onCopyFeedbackRef.current = onCopyFeedback
   const onSelectionChangeRef = useRef(onSelectionChange)
   onSelectionChangeRef.current = onSelectionChange
+
+  const colMinCh = useMemo(
+    () => (isVirtualized ? estimateColumnMinCh(columns, rows, clipValues) : null),
+    [isVirtualized, columns, rows, clipValues]
+  )
+
+  const computeWindowForScroll = useCallback(
+    (scrollTop, vpHeight, rHeight) => {
+      if (!isVirtualized) return { start: 0, end: rowCount }
+      const visibleCount = Math.max(12, Math.ceil(vpHeight / Math.max(16, rHeight)))
+      const firstVisible = Math.max(0, Math.floor(scrollTop / Math.max(16, rHeight)))
+      const start = Math.max(0, firstVisible - OVERSCAN_ROWS)
+      const end = Math.min(rowCount, firstVisible + visibleCount + OVERSCAN_ROWS)
+      return { start, end }
+    },
+    [isVirtualized, rowCount]
+  )
+
+  // Measure real rendered row height once rows/fontSize change.
+  useIsomorphicLayoutEffect(() => {
+    if (!isVirtualized) return
+    const container = containerRef.current
+    const table = tableElRef.current
+    if (!container || !table) return
+    const firstRowEl = table.querySelector('tbody tr[data-grid-row]')
+    const measuredRow = firstRowEl ? Math.round(firstRowEl.getBoundingClientRect().height) : defaultRowHeight
+    const nextRowH = measuredRow >= 16 ? measuredRow : defaultRowHeight
+    const nextVpH = container.clientHeight > 40 ? container.clientHeight : viewportHeight
+    if (nextRowH !== rowHeight) setRowHeight(nextRowH)
+    if (nextVpH !== viewportHeight) setViewportHeight(nextVpH)
+    const nextWin = computeWindowForScroll(container.scrollTop, nextVpH, nextRowH)
+    setVisibleRange(prev => (prev.start === nextWin.start && prev.end === nextWin.end ? prev : nextWin))
+  }, [isVirtualized, rows, columns, fontSize, height, defaultRowHeight])
+
+  // Observe container resize when virtualized (e.g. when user drags bottom resize handle).
   useEffect(() => {
-    onSelectionChangeRef.current?.(summary)
-  }, [summary])
+    if (!isVirtualized || typeof ResizeObserver === 'undefined') return
+    const container = containerRef.current
+    if (!container) return
+    const observer = new ResizeObserver(() => {
+      const nextVpH = container.clientHeight
+      if (nextVpH <= 40) return
+      setViewportHeight(nextVpH)
+      setVisibleRange(prev => {
+        const next = computeWindowForScroll(container.scrollTop, nextVpH, rowHeight)
+        return prev.start === next.start && prev.end === next.end ? prev : next
+      })
+    })
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [isVirtualized, containerRef, rowHeight, computeWindowForScroll])
+
+  const handleScroll = useCallback(() => {
+    if (!isVirtualized) return
+    const container = containerRef.current
+    if (!container) return
+    const scrollTop = container.scrollTop
+    const vpH = container.clientHeight > 40 ? container.clientHeight : viewportHeight
+    const rH = Math.max(16, rowHeight)
+    const firstVisible = Math.max(0, Math.floor(scrollTop / rH))
+    const visibleCount = Math.max(12, Math.ceil(vpH / rH))
+    const lastVisible = Math.min(rowCount, firstVisible + visibleCount)
+
+    setVisibleRange(prev => {
+      const needsTop = firstVisible < prev.start + RECALC_MARGIN_ROWS && prev.start > 0
+      const needsBottom = lastVisible > prev.end - RECALC_MARGIN_ROWS && prev.end < rowCount
+      if (!needsTop && !needsBottom) return prev
+      const nextStart = Math.max(0, firstVisible - OVERSCAN_ROWS)
+      const nextEnd = Math.min(rowCount, lastVisible + OVERSCAN_ROWS)
+      if (nextStart === prev.start && nextEnd === prev.end) return prev
+      return { start: nextStart, end: nextEnd }
+    })
+  }, [isVirtualized, containerRef, viewportHeight, rowHeight, rowCount])
+
+  // Directly patch selection CSS classes on mounted table rows/cells in O(visible/changed rows).
+  const syncSelectionDom = useCallback(() => {
+    const table = tableElRef.current
+    if (!table) return
+    const sel = selectionRef.current
+    const isAll = isAllSelectedFast(sel, rowCount, colCount)
+    const focus = sel?.focus || null
+
+    table.classList.toggle('result-grid-all-selected', isAll)
+
+    const thead = table.tHead
+    if (thead && thead.rows.length > 0) {
+      const headerCells = thead.rows[0].cells
+      if (headerCells.length > 0) {
+        headerCells[0].classList.toggle('result-grid-col-header-selected', isAll)
+      }
+      for (let c = 0; c < colCount; c += 1) {
+        const th = headerCells[c + 1]
+        if (!th) continue
+        if (isAll) {
+          th.classList.remove('result-grid-col-header-selected', 'result-grid-row-header-partial')
+        } else {
+          const state = getColSelectionState(sel, c, rowCount)
+          th.classList.toggle('result-grid-col-header-selected', state === 'full')
+          th.classList.toggle('result-grid-row-header-partial', state === 'partial')
+        }
+      }
+    }
+
+    const tbody = table.tBodies[0]
+    if (!tbody) return
+    const domRows = tbody.rows
+    for (let i = 0; i < domRows.length; i += 1) {
+      const tr = domRows[i]
+      const rAttr = tr.dataset.gridRow
+      if (rAttr === undefined) continue
+      const r = Number(rAttr)
+      const cells = tr.cells
+      const rowHeader = cells[0]
+
+      if (isAll) {
+        if (tr.dataset.hadSel === '1') {
+          tr.classList.remove('result-grid-row-selected')
+          if (rowHeader) {
+            rowHeader.classList.remove('result-grid-row-header-selected', 'result-grid-row-header-partial')
+          }
+          for (let c = 0; c < colCount; c += 1) {
+            const td = cells[c + 1]
+            if (td) td.classList.remove('result-grid-cell-selected', 'result-grid-cell-active')
+          }
+          tr.dataset.hadSel = ''
+          tr.dataset.hadCellSel = ''
+        }
+        if (focus && focus.r === r && cells[focus.c + 1]) {
+          cells[focus.c + 1].classList.add('result-grid-cell-active')
+          tr.dataset.hadSel = '1'
+          tr.dataset.hadCellSel = '1'
+        }
+        continue
+      }
+
+      const rowState = getRowSelectionState(sel, r, colCount)
+      if (rowState === 'none') {
+        if (tr.dataset.hadSel === '1') {
+          tr.classList.remove('result-grid-row-selected')
+          if (rowHeader) {
+            rowHeader.classList.remove('result-grid-row-header-selected', 'result-grid-row-header-partial')
+          }
+          for (let c = 0; c < colCount; c += 1) {
+            const td = cells[c + 1]
+            if (td) td.classList.remove('result-grid-cell-selected', 'result-grid-cell-active')
+          }
+          tr.dataset.hadSel = ''
+          tr.dataset.hadCellSel = ''
+        }
+        continue
+      }
+
+      if (rowState === 'full') {
+        tr.classList.add('result-grid-row-selected')
+        if (rowHeader) {
+          rowHeader.classList.remove('result-grid-row-header-partial')
+        }
+        if (tr.dataset.hadCellSel === '1' || (focus && focus.r === r)) {
+          for (let c = 0; c < colCount; c += 1) {
+            const td = cells[c + 1]
+            if (!td) continue
+            td.classList.remove('result-grid-cell-selected')
+            td.classList.toggle('result-grid-cell-active', Boolean(focus && focus.r === r && focus.c === c))
+          }
+          tr.dataset.hadCellSel = focus && focus.r === r ? '1' : ''
+        }
+        tr.dataset.hadSel = '1'
+        continue
+      }
+
+      // rowState === 'partial'
+      tr.classList.remove('result-grid-row-selected')
+      if (rowHeader) {
+        rowHeader.classList.remove('result-grid-row-header-selected')
+        rowHeader.classList.add('result-grid-row-header-partial')
+      }
+      for (let c = 0; c < colCount; c += 1) {
+        const td = cells[c + 1]
+        if (!td) continue
+        const selected = isCellSelected(sel, r, c)
+        const active = selected && Boolean(focus && focus.r === r && focus.c === c)
+        td.classList.toggle('result-grid-cell-selected', selected && !active)
+        td.classList.toggle('result-grid-cell-active', active)
+      }
+      tr.dataset.hadSel = '1'
+      tr.dataset.hadCellSel = '1'
+    }
+  }, [rowCount, colCount])
+
+  // Re-apply selection classes right before paint whenever virtualized rows mount/unmount.
+  useIsomorphicLayoutEffect(() => {
+    syncSelectionDom()
+  }, [syncSelectionDom, visibleRange, rows, columns])
+
+  const notifySummary = useCallback(
+    (forceEmpty = false) => {
+      const summary = forceEmpty
+        ? EMPTY_SUMMARY
+        : getSelectionSummary(selectionRef.current, rowCount, colCount)
+      const active = summary.cellCount > 0
+      if (hasActiveSelectionRef.current !== active) {
+        hasActiveSelectionRef.current = active
+        setHasActiveSelection(active)
+      }
+      const key = `${summary.cellCount}:${summary.rowCount}:${summary.fullRowCount}`
+      if (lastSummaryKeyRef.current !== key) {
+        lastSummaryKeyRef.current = key
+        onSelectionChangeRef.current?.(summary)
+      }
+      return summary
+    },
+    [rowCount, colCount]
+  )
+
+  const clearSelection = useCallback(() => {
+    const sel = selectionRef.current
+    const hadSelection = Boolean(sel?.draftOp || (sel?.ops && sel.ops.length > 0))
+    selectionRef.current = createEmptySelection()
+    dragRef.current = null
+    lastDragTargetRef.current = null
+    setIsDragging(false)
+    if (menuOpenRef.current) setMenu(null)
+    if (hadSelection) {
+      syncSelectionDom()
+    }
+    notifySummary(true)
+  }, [syncSelectionDom, notifySummary])
+
+  // Reset scroll, virtual window and selection when result data changes.
+  useEffect(() => {
+    selectionRef.current = createEmptySelection()
+    dragRef.current = null
+    lastDragTargetRef.current = null
+    setIsDragging(false)
+    setMenu(null)
+    hasActiveSelectionRef.current = false
+    setHasActiveSelection(false)
+    if (lastSummaryKeyRef.current !== '0:0:0') {
+      lastSummaryKeyRef.current = '0:0:0'
+      onSelectionChangeRef.current?.(EMPTY_SUMMARY)
+    }
+    if (containerRef.current) {
+      containerRef.current.scrollTop = 0
+      containerRef.current.scrollLeft = 0
+    }
+    setVisibleRange({
+      start: 0,
+      end: rowCount > VIRTUALIZE_THRESHOLD ? Math.min(rowCount, 60) : rowCount,
+    })
+  }, [rows, columns, rowCount, containerRef])
 
   const copyText = useCallback(async (text, feedback) => {
     if (text === null || text === undefined) return false
     try {
       await writeClipboardText(text)
-      if (feedback) onCopyFeedback?.(feedback)
+      if (feedback) onCopyFeedbackRef.current?.(feedback)
       return true
     } catch {
       return false
     }
-  }, [onCopyFeedback])
+  }, [])
 
   const copyCurrentSelection = useCallback(
     async ({ includeHeaders = false } = {}) => {
@@ -130,18 +610,11 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     [columns, rows, rowCount, colCount, copyText]
   )
 
-  const copyAll = useCallback(
-    async () => {
-      if (colCount === 0) return false
-      const text = formatAllText(columns, rows)
-      return copyText(text, `Tabla copiada (${rowCount} fila${rowCount === 1 ? '' : 's'})`)
-    },
-    [columns, rows, rowCount, colCount, copyText]
-  )
-
-  const clearSelection = useCallback(() => {
-    setSelection(createEmptySelection())
-  }, [])
+  const copyAll = useCallback(async () => {
+    if (colCount === 0) return false
+    const text = formatAllText(columns, rows)
+    return copyText(text, `Tabla copiada (${rowCount} fila${rowCount === 1 ? '' : 's'})`)
+  }, [columns, rows, rowCount, colCount, copyText])
 
   useImperativeHandle(
     ref,
@@ -149,33 +622,75 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       copySelection: copyCurrentSelection,
       copyAll,
       clearSelection,
-      selectAll: () => setSelection(selectAllCells(rowCount, colCount)),
+      selectAll: () => {
+        selectionRef.current = selectAllCells(rowCount, colCount)
+        syncSelectionDom()
+        notifySummary()
+      },
       getSummary: () => getSelectionSummary(selectionRef.current, rowCount, colCount),
     }),
-    [copyCurrentSelection, copyAll, clearSelection, rowCount, colCount]
+    [copyCurrentSelection, copyAll, clearSelection, syncSelectionDom, notifySummary, rowCount, colCount]
   )
 
-  // Close context menu on outside click, Escape or window blur.
+  const isWithinGridControl = useCallback(
+    (node) => {
+      if (!node) return false
+      if (containerRef.current?.contains(node)) return true
+      if (menuRef.current?.contains(node)) return true
+      if (typeof Element !== 'undefined' && node instanceof Element) {
+        if (node.closest(`[data-grid-keep-selection="${effectiveGridId}"]`)) return true
+      }
+      return false
+    },
+    [containerRef, effectiveGridId]
+  )
+
+  // Clear selection immediately when clicking outside the grid or when the window loses focus.
   useEffect(() => {
-    if (!menu) return
-    const close = () => setMenu(null)
-    const onKey = (e) => {
-      if (e.key === 'Escape') close()
+    if (!hasActiveSelection && !menu) return
+
+    const onDocPointerDown = (e) => {
+      if (isWithinGridControl(e.target)) return
+      clearSelection()
     }
-    window.addEventListener('pointerdown', close)
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('blur', close)
+    const onWindowBlur = () => {
+      clearSelection()
+    }
+    const onDocKeyDown = (e) => {
+      if (menuOpenRef.current && e.key === 'Escape') {
+        setMenu(null)
+        containerRef.current?.focus({ preventScroll: true })
+      }
+    }
+
+    document.addEventListener('pointerdown', onDocPointerDown, true)
+    window.addEventListener('blur', onWindowBlur)
+    window.addEventListener('keydown', onDocKeyDown)
     return () => {
-      window.removeEventListener('pointerdown', close)
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('blur', close)
+      document.removeEventListener('pointerdown', onDocPointerDown, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('keydown', onDocKeyDown)
     }
-  }, [menu])
+  }, [hasActiveSelection, menu, isWithinGridControl, clearSelection, containerRef])
+
+  const handleContainerBlur = useCallback(
+    (e) => {
+      if (dragRef.current || menuOpenRef.current) return
+      const nextTarget = e.relatedTarget
+      if (nextTarget && isWithinGridControl(nextTarget)) return
+      clearSelection()
+    },
+    [isWithinGridControl, clearSelection]
+  )
 
   const extendDragToTarget = useCallback(
     (targetR, targetC) => {
       const drag = dragRef.current
       if (!drag) return
+      const prevTarget = lastDragTargetRef.current
+      if (prevTarget && prevTarget.r === targetR && prevTarget.c === targetC) return
+      lastDragTargetRef.current = { r: targetR, c: targetC }
+
       if (
         (drag.kind === 'cell' && (targetR !== drag.initialR || targetC !== drag.initialC)) ||
         (drag.kind === 'row' && targetR !== drag.initialR) ||
@@ -184,22 +699,40 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         drag.didDrag = true
         didDragRef.current = true
       }
-      setSelection(prev => updateDragSelection(prev, drag, targetR, targetC, { rowCount, colCount }))
+
+      const nextSel = updateDragSelection(selectionRef.current, drag, targetR, targetC, { rowCount, colCount })
+      if (nextSel !== selectionRef.current) {
+        selectionRef.current = nextSel
+        syncSelectionDom()
+      }
     },
-    [rowCount, colCount]
+    [rowCount, colCount, syncSelectionDom]
   )
 
-  // Handle global pointerup / blur and edge auto-scrolling while dragging.
+  // Global drag finish + on-demand edge auto-scroll (only runs rAF when pointer is in edge zone).
   useEffect(() => {
     if (!isDragging) return
 
     let rafId = null
+    let scrollVel = { dx: 0, dy: 0 }
+
+    const stopAutoScroll = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      scrollVel = { dx: 0, dy: 0 }
+    }
 
     const finishDrag = () => {
+      stopAutoScroll()
       const wasDragging = dragRef.current?.didDrag || false
       dragRef.current = null
+      lastDragTargetRef.current = null
       setIsDragging(false)
-      setSelection(prev => commitDragSelection(prev))
+      selectionRef.current = commitDragSelection(selectionRef.current)
+      syncSelectionDom()
+      notifySummary()
       if (wasDragging) {
         didDragRef.current = true
         setTimeout(() => {
@@ -213,7 +746,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       const drag = dragRef.current
       if (!container || !drag) return
       const rect = container.getBoundingClientRect()
-      const headerHeight = container.querySelector('thead')?.getBoundingClientRect().height || 26
+      const headerHeight = tableElRef.current?.tHead?.getBoundingClientRect().height || 26
       const clampedX = Math.max(rect.left + 4, Math.min(rect.right - 4, clientX))
       const minY = drag.kind === 'col' ? rect.top + 4 : rect.top + headerHeight + 2
       const clampedY = Math.max(minY, Math.min(rect.bottom - 4, clientY))
@@ -235,140 +768,188 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       }
     }
 
-    const onPointerMove = (e) => {
-      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+    const stepAutoScroll = () => {
+      rafId = null
       const container = containerRef.current
-      if (!container) return
-      const rect = container.getBoundingClientRect()
-      // If the pointer is outside the scroll box, keep extending toward the nearest visible edge cell.
-      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
-        hitTestAndExtend(e.clientX, e.clientY)
+      const drag = dragRef.current
+      if (!container || !drag || (scrollVel.dx === 0 && scrollVel.dy === 0)) return
+
+      const prevTop = container.scrollTop
+      const prevLeft = container.scrollLeft
+      container.scrollTop += scrollVel.dy
+      container.scrollLeft += scrollVel.dx
+
+      if (container.scrollTop !== prevTop || container.scrollLeft !== prevLeft) {
+        hitTestAndExtend(lastPointerRef.current.x, lastPointerRef.current.y)
+        rafId = window.requestAnimationFrame(stepAutoScroll)
       }
     }
 
-    const tickAutoScroll = () => {
+    const onPointerMove = (e) => {
+      const x = e.clientX
+      const y = e.clientY
+      lastPointerRef.current = { x, y }
       const container = containerRef.current
       const drag = dragRef.current
-      if (container && drag) {
-        const rect = container.getBoundingClientRect()
-        const { x, y } = lastPointerRef.current
-        const headerHeight = container.querySelector('thead')?.getBoundingClientRect().height || 26
-        let dx = 0
-        let dy = 0
+      if (!container || !drag) return
 
-        if (drag.kind !== 'col') {
-          const topThreshold = rect.top + headerHeight + EDGE_SCROLL_ZONE
-          const bottomThreshold = rect.bottom - EDGE_SCROLL_ZONE
-          if (y < topThreshold) {
-            dy = -Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((topThreshold - y) / 4)))
-          } else if (y > bottomThreshold) {
-            dy = Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((y - bottomThreshold) / 4)))
-          }
-        }
-        if (drag.kind !== 'row') {
-          const leftThreshold = rect.left + EDGE_SCROLL_ZONE
-          const rightThreshold = rect.right - EDGE_SCROLL_ZONE
-          if (x < leftThreshold) {
-            dx = -Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((leftThreshold - x) / 4)))
-          } else if (x > rightThreshold) {
-            dx = Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((x - rightThreshold) / 4)))
-          }
-        }
+      const rect = container.getBoundingClientRect()
+      const headerHeight = tableElRef.current?.tHead?.getBoundingClientRect().height || 26
 
-        if (dx !== 0 || dy !== 0) {
-          const prevTop = container.scrollTop
-          const prevLeft = container.scrollLeft
-          container.scrollTop += dy
-          container.scrollLeft += dx
-          if (container.scrollTop !== prevTop || container.scrollLeft !== prevLeft) {
-            hitTestAndExtend(x, y)
-          }
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) {
+        hitTestAndExtend(x, y)
+      }
+
+      let dx = 0
+      let dy = 0
+      if (drag.kind !== 'col') {
+        const topThreshold = rect.top + headerHeight + EDGE_SCROLL_ZONE
+        const bottomThreshold = rect.bottom - EDGE_SCROLL_ZONE
+        if (y < topThreshold) {
+          dy = -Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((topThreshold - y) / 4)))
+        } else if (y > bottomThreshold) {
+          dy = Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((y - bottomThreshold) / 4)))
         }
       }
-      rafId = window.requestAnimationFrame(tickAutoScroll)
+      if (drag.kind !== 'row') {
+        const leftThreshold = rect.left + EDGE_SCROLL_ZONE
+        const rightThreshold = rect.right - EDGE_SCROLL_ZONE
+        if (x < leftThreshold) {
+          dx = -Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((leftThreshold - x) / 4)))
+        } else if (x > rightThreshold) {
+          dx = Math.min(MAX_SCROLL_STEP, Math.max(3, Math.ceil((x - rightThreshold) / 4)))
+        }
+      }
+
+      scrollVel = { dx, dy }
+      if (dx !== 0 || dy !== 0) {
+        if (rafId === null) rafId = window.requestAnimationFrame(stepAutoScroll)
+      } else {
+        stopAutoScroll()
+      }
     }
 
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', finishDrag)
     window.addEventListener('blur', finishDrag)
-    rafId = window.requestAnimationFrame(tickAutoScroll)
 
     return () => {
+      stopAutoScroll()
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', finishDrag)
       window.removeEventListener('blur', finishDrag)
-      if (rafId !== null) window.cancelAnimationFrame(rafId)
     }
-  }, [isDragging, containerRef, extendDragToTarget])
+  }, [isDragging, containerRef, extendDragToTarget, syncSelectionDom, notifySummary])
 
-  const focusContainer = () => {
+  const focusContainer = useCallback(() => {
     containerRef.current?.focus({ preventScroll: true })
-  }
+  }, [containerRef])
 
-  const handleCellPointerDown = (e, r, c, isStructured = false) => {
-    if (e.button !== 0 || rowCount === 0 || colCount === 0) return
-    if (!isStructured || e.shiftKey || e.ctrlKey || e.metaKey) {
-      e.preventDefault()
-    }
-    try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
-    focusContainer()
-    setMenu(null)
-    lastPointerRef.current = { x: e.clientX, y: e.clientY }
-    didDragRef.current = false
-    const { selection: nextSel, drag } = startCellPointerSelection(selectionRef.current, r, c, {
-      ctrlKey: e.ctrlKey || e.metaKey,
-      shiftKey: e.shiftKey,
-      rowCount,
-      colCount,
-    })
-    dragRef.current = drag ? { ...drag, didDrag: false } : null
-    setSelection(nextSel)
-    if (drag) setIsDragging(true)
-  }
+  // Delegated pointerdown handler for corner #, column headers, row headers and data cells.
+  const handleTablePointerDown = useCallback(
+    (e) => {
+      if (e.button !== 0 || rowCount === 0 || colCount === 0) return
+      const target = e.target instanceof Element
+        ? e.target.closest('td[data-grid-row], th[data-grid-col-header], th[data-grid-corner]')
+        : null
+      if (!target) return
 
-  const handleRowHeaderPointerDown = (e, r) => {
-    if (e.button !== 0 || rowCount === 0 || colCount === 0) return
-    e.preventDefault()
-    focusContainer()
-    setMenu(null)
-    lastPointerRef.current = { x: e.clientX, y: e.clientY }
-    didDragRef.current = false
-    const { selection: nextSel, drag } = startRowPointerSelection(selectionRef.current, r, {
-      ctrlKey: e.ctrlKey || e.metaKey,
-      shiftKey: e.shiftKey,
-      rowCount,
-      colCount,
-    })
-    dragRef.current = drag ? { ...drag, didDrag: false } : null
-    setSelection(nextSel)
-    if (drag) setIsDragging(true)
-  }
+      const isCorner = target.hasAttribute('data-grid-corner')
+      const isColHeader = target.hasAttribute('data-grid-col-header')
+      const isRowHeader = target.hasAttribute('data-grid-row-header')
+      const isStructured = Boolean(target.getAttribute('data-structured'))
+      const ctrlKey = e.ctrlKey || e.metaKey
+      const shiftKey = e.shiftKey
 
-  const handleColHeaderPointerDown = (e, c) => {
-    if (e.button !== 0 || rowCount === 0 || colCount === 0) return
-    e.preventDefault()
-    focusContainer()
-    setMenu(null)
-    lastPointerRef.current = { x: e.clientX, y: e.clientY }
-    didDragRef.current = false
-    const { selection: nextSel, drag } = startColPointerSelection(selectionRef.current, c, {
-      ctrlKey: e.ctrlKey || e.metaKey,
-      shiftKey: e.shiftKey,
-      rowCount,
-      colCount,
-    })
-    dragRef.current = drag ? { ...drag, didDrag: false } : null
-    setSelection(nextSel)
-    if (drag) setIsDragging(true)
-  }
+      if (!isStructured || shiftKey || ctrlKey || isCorner || isColHeader || isRowHeader) {
+        e.preventDefault()
+      }
+      try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
+      focusContainer()
+      if (menuOpenRef.current) setMenu(null)
+      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+      didDragRef.current = false
+      lastDragTargetRef.current = null
 
-  const handleSelectAllPointerDown = (e) => {
-    if (e.button !== 0 || rowCount === 0 || colCount === 0) return
-    e.preventDefault()
-    focusContainer()
-    setMenu(null)
-    setSelection(selectAllCells(rowCount, colCount))
-  }
+      if (isCorner) {
+        selectionRef.current = selectAllCells(rowCount, colCount)
+        syncSelectionDom()
+        notifySummary()
+        return
+      }
+
+      let result
+      if (isColHeader) {
+        const c = Number(target.getAttribute('data-grid-col'))
+        result = startColPointerSelection(selectionRef.current, c, { ctrlKey, shiftKey, rowCount, colCount })
+      } else if (isRowHeader) {
+        const r = Number(target.getAttribute('data-grid-row'))
+        result = startRowPointerSelection(selectionRef.current, r, { ctrlKey, shiftKey, rowCount, colCount })
+      } else {
+        const r = Number(target.getAttribute('data-grid-row'))
+        const c = Number(target.getAttribute('data-grid-col'))
+        result = startCellPointerSelection(selectionRef.current, r, c, { ctrlKey, shiftKey, rowCount, colCount })
+      }
+
+      selectionRef.current = result.selection
+      dragRef.current = result.drag ? { ...result.drag, didDrag: false } : null
+      syncSelectionDom()
+
+      // Activate outside-click listener immediately without re-rendering table content.
+      if (!hasActiveSelectionRef.current) {
+        hasActiveSelectionRef.current = true
+        setHasActiveSelection(true)
+      }
+      if (result.drag) setIsDragging(true)
+    },
+    [rowCount, colCount, focusContainer, syncSelectionDom, notifySummary]
+  )
+
+  // Delegated pointermove handler (no-op unless dragging; O(1) when hovering inside same cell).
+  const handleTablePointerMove = useCallback(
+    (e) => {
+      const drag = dragRef.current
+      if (!drag) return
+      const target = e.target instanceof Element
+        ? e.target.closest('td[data-grid-row], th[data-grid-col-header]')
+        : null
+      if (!target) return
+
+      const rAttr = target.getAttribute('data-grid-row')
+      const cAttr = target.getAttribute('data-grid-col')
+
+      if (drag.kind === 'row' && rAttr !== null) {
+        extendDragToTarget(Number(rAttr), 0)
+      } else if (drag.kind === 'col' && cAttr !== null) {
+        extendDragToTarget(0, Number(cAttr))
+      } else if (drag.kind === 'cell' && rAttr !== null) {
+        const c = cAttr !== null ? Number(cAttr) : 0
+        extendDragToTarget(Number(rAttr), c)
+      }
+    },
+    [extendDragToTarget]
+  )
+
+  // Delegated click handler for opening JSON/XML structured viewer on plain single clicks.
+  const handleTableClick = useCallback(
+    (e) => {
+      if (!onOpenCellRef.current) return
+      if (e.ctrlKey || e.metaKey || e.shiftKey || didDragRef.current) return
+      const target = e.target instanceof Element ? e.target.closest('td[data-structured]') : null
+      if (!target) return
+      const hint = target.getAttribute('data-structured')
+      const r = Number(target.getAttribute('data-grid-row'))
+      const c = Number(target.getAttribute('data-grid-col'))
+      if (!hint || Number.isNaN(r) || Number.isNaN(c)) return
+      const cell = rows[r]?.[c]
+      onOpenCellRef.current({
+        value: cell,
+        hint,
+        subtitle: `${columns[c]} · fila ${r + 1}`,
+      })
+    },
+    [columns, rows]
+  )
 
   const clampMenuPosition = (x, y) => {
     const maxX = Math.max(8, (window.innerWidth || 1200) - MENU_EST_WIDTH)
@@ -379,45 +960,75 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     }
   }
 
-  const handleCellContextMenu = (e, r, c) => {
-    e.preventDefault()
-    e.stopPropagation()
-    focusContainer()
-    // Preserve existing multi-selection when right-clicking a cell already inside it.
-    if (!isCellSelected(selectionRef.current, r, c)) {
-      setSelection(selectSingleCell(r, c, rowCount, colCount))
-    }
-    const pos = clampMenuPosition(e.clientX, e.clientY)
-    setMenu({ ...pos, r, c, target: 'cell' })
-  }
+  // Delegated right-click handler: preserves existing multi-selection when clicking inside it.
+  const handleTableContextMenu = useCallback(
+    (e) => {
+      const target = e.target instanceof Element
+        ? e.target.closest('td[data-grid-row], th[data-grid-col-header]')
+        : null
+      if (!target) return
 
-  const handleRowContextMenu = (e, r) => {
-    e.preventDefault()
-    e.stopPropagation()
-    focusContainer()
-    if (getRowSelectionState(selectionRef.current, r, colCount) === 'none') {
-      setSelection(selectSingleRow(r, rowCount, colCount))
-    }
-    const pos = clampMenuPosition(e.clientX, e.clientY)
-    setMenu({ ...pos, r, c: 0, target: 'row' })
-  }
+      e.preventDefault()
+      e.stopPropagation()
+      focusContainer()
 
-  const handleColContextMenu = (e, c) => {
-    e.preventDefault()
-    e.stopPropagation()
-    focusContainer()
-    const pos = clampMenuPosition(e.clientX, e.clientY)
-    setMenu({ ...pos, r: 0, c, target: 'col' })
-  }
+      const isColHeader = target.hasAttribute('data-grid-col-header')
+      const isRowHeader = target.hasAttribute('data-grid-row-header')
+      const r = isColHeader ? 0 : Number(target.getAttribute('data-grid-row'))
+      const c = isRowHeader ? 0 : Number(target.getAttribute('data-grid-col'))
+
+      if (isRowHeader) {
+        if (getRowSelectionState(selectionRef.current, r, colCount) === 'none') {
+          selectionRef.current = selectSingleRow(r, rowCount, colCount)
+          syncSelectionDom()
+          notifySummary()
+        }
+      } else if (!isColHeader) {
+        if (!isCellSelected(selectionRef.current, r, c)) {
+          selectionRef.current = selectSingleCell(r, c, rowCount, colCount)
+          syncSelectionDom()
+          notifySummary()
+        }
+      }
+
+      const pos = clampMenuPosition(e.clientX, e.clientY)
+      const menuSummary = getSelectionSummary(selectionRef.current, rowCount, colCount)
+      const selectedRows = getSelectedRowIndices(selectionRef.current, rowCount, colCount)
+      setMenu({
+        ...pos,
+        r,
+        c,
+        target: isColHeader ? 'col' : isRowHeader ? 'row' : 'cell',
+        summary: menuSummary,
+        selectedRows,
+      })
+    },
+    [rowCount, colCount, focusContainer, syncSelectionDom, notifySummary]
+  )
 
   const scrollCellIntoView = useCallback(
     (r, c) => {
       const container = containerRef.current
       if (!container) return
       const el = container.querySelector(`td[data-grid-row="${r}"][data-grid-col="${c}"]`)
-      el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (el) {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        return
+      }
+      if (isVirtualized) {
+        const headerH = tableElRef.current?.tHead?.getBoundingClientRect().height || 26
+        const targetTop = r * rowHeight
+        const targetBottom = targetTop + rowHeight
+        const viewTop = container.scrollTop
+        const viewBottom = viewTop + Math.max(40, container.clientHeight - headerH)
+        if (targetTop < viewTop) {
+          container.scrollTop = targetTop
+        } else if (targetBottom > viewBottom) {
+          container.scrollTop = Math.max(0, targetBottom - (container.clientHeight - headerH))
+        }
+      }
     },
-    [containerRef]
+    [containerRef, isVirtualized, rowHeight]
   )
 
   const handleKeyDown = (e) => {
@@ -437,20 +1048,22 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
       if (rowCount > 0 && colCount > 0) {
         e.preventDefault()
         e.stopPropagation()
-        setSelection(selectAllCells(rowCount, colCount))
+        selectionRef.current = selectAllCells(rowCount, colCount)
+        syncSelectionDom()
+        notifySummary()
       }
       return
     }
 
     if (e.key === 'Escape') {
-      if (menu) {
+      if (menuOpenRef.current) {
         e.preventDefault()
         e.stopPropagation()
         setMenu(null)
-      } else if (getSelectionSummary(selectionRef.current, rowCount, colCount).cellCount > 0) {
+      } else if (hasActiveSelectionRef.current) {
         e.preventDefault()
         e.stopPropagation()
-        setSelection(createEmptySelection())
+        clearSelection()
       }
       return
     }
@@ -470,25 +1083,27 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         rowCount,
         colCount,
       })
-      setSelection(next)
+      selectionRef.current = next
+      syncSelectionDom()
+      notifySummary()
       if (next.focus) {
         scrollCellIntoView(next.focus.r, next.focus.c)
       }
     }
   }
 
-  // Build context menu options based on current selection and right-clicked target.
   const menuItems = useMemo(() => {
     if (!menu) return []
     const items = []
-    const selectedRows = getSelectedRowIndices(selection, rowCount, colCount)
-    const hasMultiSelection = summary.cellCount > 1
+    const menuSummary = menu.summary || EMPTY_SUMMARY
+    const selectedRows = menu.selectedRows || []
+    const hasMultiSelection = menuSummary.cellCount > 1
 
     if (hasMultiSelection) {
       const selDesc =
-        summary.fullRowCount > 0 && summary.fullRowCount === summary.rowCount
-          ? `${summary.fullRowCount} ${summary.fullRowCount === 1 ? 'fila' : 'filas'}`
-          : `${summary.cellCount} celdas`
+        menuSummary.fullRowCount > 0 && menuSummary.fullRowCount === menuSummary.rowCount
+          ? `${menuSummary.fullRowCount} ${menuSummary.fullRowCount === 1 ? 'fila' : 'filas'}`
+          : `${menuSummary.cellCount} celdas`
       items.push({
         label: `Copiar selección (${selDesc})`,
         shortcut: 'Ctrl+C',
@@ -574,9 +1189,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
     }
 
     return items
-  }, [menu, selection, summary, rowCount, colCount, columns, rows, copyCurrentSelection, copyText, copyAll])
-
-  const allSelected = rowCount > 0 && colCount > 0 && summary.cellCount === rowCount * colCount
+  }, [menu, rowCount, colCount, columns, rows, copyCurrentSelection, copyText, copyAll])
 
   return (
     <>
@@ -584,162 +1197,42 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
         ref={containerRef}
         tabIndex={0}
         onKeyDown={handleKeyDown}
+        onBlur={handleContainerBlur}
+        onScroll={handleScroll}
         className={clsx(containerClassName, 'select-none')}
         style={height ? { height } : { maxHeight }}
       >
-        <table
-          onDragStart={(e) => e.preventDefault()}
-          className={clsx('border-collapse min-w-full', tableClassName)}
-          style={fontSize ? { fontSize: `${fontSize}px` } : undefined}
-        >
-          <thead className="sticky top-0 z-10">
-            <tr className="bg-surface-700 border-b border-surface-600">
-              <th
-                onPointerDown={handleSelectAllPointerDown}
-                className={clsx(
-                  'px-2 py-1.5 text-right text-slate-500 font-normal border-r border-surface-600/80 cursor-pointer hover:text-slate-200 transition-colors',
-                  rowNumberWidthClass,
-                  allSelected && 'result-grid-col-header-selected'
-                )}
-                title="Clic para seleccionar toda la tabla (Ctrl+A)"
-              >
-                #
-              </th>
-              {columns.map((c, i) => {
-                const isLast = i === colCount - 1
-                const colState = getColSelectionState(selection, i, rowCount)
-                return (
-                  <th
-                    key={i}
-                    data-grid-col={i}
-                    onPointerDown={(e) => handleColHeaderPointerDown(e, i)}
-                    onPointerEnter={() => {
-                      if (dragRef.current?.kind === 'col') {
-                        extendDragToTarget(0, i)
-                      }
-                    }}
-                    onContextMenu={(e) => handleColContextMenu(e, i)}
-                    className={clsx(
-                      headerCellClassName,
-                      'text-left font-medium text-slate-300 whitespace-nowrap cursor-pointer hover:text-white transition-colors',
-                      isLast ? 'w-full border-r-0' : 'border-r border-surface-600/80',
-                      colState === 'full' && 'result-grid-col-header-selected',
-                      colState === 'partial' && 'result-grid-row-header-partial'
-                    )}
-                    title="Clic o arrastra para seleccionar columna · Ctrl+Clic para combinar"
-                  >
-                    {c}
-                  </th>
-                )
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {rowCount === 0 ? (
-              <tr>
-                <td colSpan={colCount + 1} className={emptyClassName}>
-                  {emptyText}
-                </td>
-              </tr>
-            ) : (
-              rows.map((row, r) => {
-                const rowState = getRowSelectionState(selection, r, colCount)
-                return (
-                  <tr
-                    key={r}
-                    className={clsx(
-                      r % 2 === 0 ? evenRowClass : rowStripeClass,
-                      'hover:bg-surface-700/30'
-                    )}
-                  >
-                    <td
-                      data-grid-row={r}
-                      onPointerDown={(e) => handleRowHeaderPointerDown(e, r)}
-                      onPointerEnter={() => {
-                        if (!dragRef.current) return
-                        if (dragRef.current.kind === 'row') {
-                          extendDragToTarget(r, 0)
-                        } else if (dragRef.current.kind === 'cell') {
-                          extendDragToTarget(r, 0)
-                        }
-                      }}
-                      onContextMenu={(e) => handleRowContextMenu(e, r)}
-                      className={clsx(
-                        'px-2 py-1 text-right text-slate-500 font-mono border-r border-surface-700/60 cursor-pointer hover:text-slate-200 transition-colors',
-                        rowState === 'full' && 'result-grid-row-header-selected',
-                        rowState === 'partial' && 'result-grid-row-header-partial'
-                      )}
-                      title="Clic o arrastra para seleccionar fila(s) · Ctrl+Clic para sumar o quitar filas"
-                    >
-                      {r + 1}
-                    </td>
-                    {row.map((cell, c) => {
-                      const isLast = c === colCount - 1
-                      const structured = onOpenCell ? detectType(cell, types[c]) : null
-                      const isSelected = isCellSelected(selection, r, c)
-                      const isActive = isSelected && selection.focus?.r === r && selection.focus?.c === c
-                      return (
-                        <td
-                          key={c}
-                          data-grid-row={r}
-                          data-grid-col={c}
-                          className={clsx(
-                            cellPaddingClassName,
-                            'font-mono whitespace-nowrap align-top cursor-cell',
-                            isLast ? 'border-r-0' : 'border-r border-surface-700/60',
-                            isSelected && (isActive ? 'result-grid-cell-active' : 'result-grid-cell-selected'),
-                            structured
-                              ? 'max-w-[320px] overflow-hidden text-ellipsis text-sky-300 cursor-pointer hover:bg-sky-500/10 underline decoration-dotted underline-offset-2'
-                              : !isSelected && 'text-slate-200'
-                          )}
-                          title={
-                            structured
-                              ? `Clic para ver como ${structured.toUpperCase()} · Ctrl+Clic o arrastra para seleccionar`
-                              : clipValues && typeof cell === 'string' && cell.length > MAX_CELL_CHARS
-                              ? `${cell.slice(0, TOOLTIP_CHARS)}${cell.length > TOOLTIP_CHARS ? '…' : ''}`
-                              : undefined
-                          }
-                          onPointerDown={(e) => handleCellPointerDown(e, r, c, Boolean(structured))}
-                          onPointerEnter={() => {
-                            if (!dragRef.current) return
-                            extendDragToTarget(r, c)
-                          }}
-                          onClick={(e) => {
-                            if (!structured) return
-                            if (e.ctrlKey || e.metaKey || e.shiftKey) return
-                            if (didDragRef.current) return
-                            onOpenCell({
-                              value: cell,
-                              hint: structured,
-                              subtitle: `${columns[c]} · fila ${r + 1}`,
-                            })
-                          }}
-                          onContextMenu={(e) => handleCellContextMenu(e, r, c)}
-                        >
-                          {cell === null ? (
-                            <span className={clsx('italic', isSelected ? 'text-slate-300' : 'text-slate-500')}>NULL</span>
-                          ) : cell === '' ? (
-                            <span className={clsx('italic', isSelected ? 'text-slate-300' : 'text-slate-500')}>(vacío)</span>
-                          ) : structured ? (
-                            summarize(cell)
-                          ) : clipValues && typeof cell === 'string' ? (
-                            clip(cell)
-                          ) : (
-                            cell
-                          )}
-                        </td>
-                      )
-                    })}
-                  </tr>
-                )
-              })
-            )}
-          </tbody>
-        </table>
+        <ResultTableContent
+          columns={columns}
+          rows={rows}
+          types={types}
+          fontSize={fontSize}
+          clipValues={clipValues}
+          hasOpenCell={Boolean(onOpenCell)}
+          tableClassName={tableClassName}
+          headerCellClassName={headerCellClassName}
+          cellPaddingClassName={cellPaddingClassName}
+          rowNumberWidthClass={rowNumberWidthClass}
+          emptyText={emptyText}
+          emptyClassName={emptyClassName}
+          rowStripeClass={rowStripeClass}
+          evenRowClass={evenRowClass}
+          isVirtualized={isVirtualized}
+          startRow={visibleRange.start}
+          endRow={visibleRange.end}
+          rowHeight={rowHeight}
+          colMinCh={colMinCh}
+          tableElRef={tableElRef}
+          onTablePointerDown={handleTablePointerDown}
+          onTablePointerMove={handleTablePointerMove}
+          onTableClick={handleTableClick}
+          onTableContextMenu={handleTableContextMenu}
+        />
       </div>
 
       {menu && menuItems.length > 0 && (
         <div
+          ref={menuRef}
           className="fixed z-50 min-w-[220px] rounded-lg border border-surface-600/90 py-1 text-xs shadow-2xl select-none bg-surface-800"
           style={{ top: menu.y, left: menu.x }}
           onPointerDown={(e) => e.stopPropagation()}
@@ -755,6 +1248,7 @@ const SelectableResultTable = forwardRef(function SelectableResultTable(
                 onClick={() => {
                   item.fn()
                   setMenu(null)
+                  focusContainer()
                 }}
                 className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left text-slate-200 hover:text-white hover:bg-brand-dark/45 transition-colors"
               >

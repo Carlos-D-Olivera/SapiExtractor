@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useId } from 'react'
 import {
   ArrowLeft, Play, Ban, Loader2, AlertCircle, ChevronRight, ChevronDown, Bug, Terminal,
   CheckCircle2, XCircle, Undo2, Info, SlidersHorizontal, Copy, Check,
@@ -511,6 +511,7 @@ function DebugResultSet({ set, index }) {
   const columns = set.columns || []
   const rows = set.rows || []
   const tableRef = useRef(null)
+  const gridId = useId()
   const [selSummary, setSelSummary] = useState(null)
   const [copyFeedback, setCopyFeedback] = useState('')
   const timerRef = useRef(null)
@@ -548,6 +549,8 @@ function DebugResultSet({ set, index }) {
         {selSummary?.cellCount > 0 && (
           <button
             type="button"
+            data-grid-keep-selection={gridId}
+            onPointerDown={(e) => e.preventDefault()}
             onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
             className="text-[11px] text-brand-light hover:text-white flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-brand-dark/30 transition-colors"
             title="Copiar celdas o filas seleccionadas (Ctrl+C)"
@@ -568,6 +571,7 @@ function DebugResultSet({ set, index }) {
       </div>
       <SelectableResultTable
         ref={tableRef}
+        gridId={gridId}
         columns={columns}
         rows={rows}
         maxHeight="55vh"

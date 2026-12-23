@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useRef, useEffect, useId } from 'react'
 import { Play, Plus, X, Loader2, AlertCircle, Ban, Clock, Table2, Trash2, Sparkles, FileCode2, FileSpreadsheet, Check, History, RotateCcw, Save, MessageSquare, Copy } from 'lucide-react'
 import clsx from 'clsx'
 import SqlEditor, { getIdentifierAtCursor, stripQuotes } from './SqlEditor'
@@ -1403,13 +1403,17 @@ export function ResultArea({
 }
 
 const MIN_GRID_HEIGHT = 80
+const EMPTY_LIST = Object.freeze([])
 
 function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, onOpenCell, onCopyFeedback }) {
-  const { columns = [], rows = [], types = [] } = set
+  const columns = set.columns || EMPTY_LIST
+  const rows = set.rows || EMPTY_LIST
+  const types = set.types || EMPTY_LIST
   const [height, setHeight] = useState(null) // null = automatic (up to 45% of the window)
   const [selSummary, setSelSummary] = useState(null)
   const boxRef = useRef(null)
   const tableRef = useRef(null)
+  const gridId = useId()
 
   // Drag the bottom edge to resize this result set, like Management Studio.
   const startResize = (e) => {
@@ -1444,6 +1448,8 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
         {selSummary?.cellCount > 0 && (
           <button
             type="button"
+            data-grid-keep-selection={gridId}
+            onPointerDown={(e) => e.preventDefault()}
             onClick={() => tableRef.current?.copySelection({ includeHeaders: false })}
             className="btn-secondary text-[11px] py-1 px-2 text-brand-light border-brand-accent/50"
             title="Copiar celdas o filas seleccionadas (Ctrl+C · Ctrl+Shift+C con encabezados)"
@@ -1479,6 +1485,7 @@ function ResultGrid({ set, index, total, fontSize, onInsertScript, onExportCsv, 
       <SelectableResultTable
         ref={tableRef}
         scrollRef={boxRef}
+        gridId={gridId}
         columns={columns}
         rows={rows}
         types={types}
