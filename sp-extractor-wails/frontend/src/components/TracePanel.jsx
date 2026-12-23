@@ -2,9 +2,10 @@ import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import {
   Play, Square, Pause, Eraser, Search, Loader2, AlertCircle, ShieldAlert, Copy, Check,
   Terminal, ArrowDownToLine, Trash2, Bug, Filter, RotateCw, ChevronDown, ChevronUp,
-  Database, User, Monitor, Hash, AppWindow, X, Lock, Info,
+  Database, User, Monitor, Hash, AppWindow, FileCode2, X, Lock, Info,
 } from 'lucide-react'
 import clsx from 'clsx'
+import { formatTraceQueryDisplay, filterTraceEvents } from '../utils/traceFilter'
 
 const go = () => import('../../wailsjs/go/main/App')
 
@@ -41,8 +42,6 @@ function fmtTime(iso) {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`
 }
 
-const oneLine = (s) => (s || '').replace(/\s+/g, ' ').trim()
-
 // Server-side filters (like the filters of SSMS's Profiler). They are remembered per database.
 const DEFAULT_FILTERS = { loginMode: 'me', loginOther: '', host: '', pid: '', app: '' }
 
@@ -67,7 +66,7 @@ function describeOptions(o, dbName) {
 }
 
 // One filter of the panel: a titled card that lights up while it has a value.
-function FilterCard({ icon: Icon, label, hint, active, wide, children }) {
+function FilterCard({ icon: Icon, label, hint, active, wide, badge, children }) {
   return (
     <div
       title={hint}
@@ -80,6 +79,11 @@ function FilterCard({ icon: Icon, label, hint, active, wide, children }) {
       <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-widest font-semibold">
         <Icon className={clsx('w-3.5 h-3.5', active ? 'text-sky-300' : 'text-slate-500')} />
         <span className={active ? 'text-sky-200' : 'text-slate-500'}>{label}</span>
+        {badge && (
+          <span className="px-1.5 py-0.5 rounded text-[9px] font-medium tracking-normal normal-case border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+            {badge}
+          </span>
+        )}
         {active && <span className="ml-auto w-1.5 h-1.5 rounded-full bg-sky-400" />}
       </div>
       {children}
@@ -88,18 +92,20 @@ function FilterCard({ icon: Icon, label, hint, active, wide, children }) {
 }
 
 // Text input with a clear button.
-function FilterInput({ value, onChange, placeholder, numeric }) {
+function FilterInput({ value, onChange, placeholder, numeric, ariaLabel }) {
   return (
     <div className="relative">
       <input
         className="input-field py-1.5 pr-7 text-xs w-full font-mono"
         inputMode={numeric ? 'numeric' : undefined}
         placeholder={placeholder}
+        aria-label={ariaLabel}
         value={value}
         onChange={e => onChange(e.target.value)}
+        onKeyDown={e => { if (e.key === 'Escape' && value) onChange('') }}
       />
       {value && (
-        <button onClick={() => onChange('')} title="Borrar"
+        <button type="button" onClick={() => onChange('')} title="Borrar" aria-label="Borrar"
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-500 hover:text-white hover:bg-surface-600">
           <X className="w-3 h-3" />
         </button>
@@ -140,8 +146,8 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
   const [filters, setFilters] = useState(() => loadFilters(filtersKey))
   const [showFilters, setShowFilters] = useState(true)
   const [applied, setApplied] = useState(null) // options the running trace was started with
-  // Display filters (instant).
-  const [text, setText] = useState('')
+  // Display filters (instant, client-side — never drop captured events).
+  const [queryFilter, setQueryFilter] = useState('')
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [autoScroll, setAutoScroll] = useState(true)
   const [copied, setCopied] = useState(false)
@@ -203,7 +209,10 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
   }
   const currentOptions = buildOptions()
   const dirty = running && applied !== null && JSON.stringify(applied) !== JSON.stringify(currentOptions)
-  const activeFilters = [currentOptions.login, currentOptions.host, currentOptions.hostPid, currentOptions.app].filter(Boolean).length
+  const hasQueryFilter = queryFilter.trim() !== ''
+  const hasDisplayFilter = hasQueryFilter || onlyErrors
+  const activeServerFilters = [currentOptions.login, currentOptions.host, currentOptions.hostPid, currentOptions.app].filter(Boolean).length
+  const activeFilters = activeServerFilters + (hasQueryFilter ? 1 : 0)
 
   // A trace may already be running (e.g. component remounted).
   useEffect(() => {
@@ -297,14 +306,10 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
     }
   }
 
-  const filtered = useMemo(() => {
-    const q = text.trim().toLowerCase()
-    return events.filter(e => {
-      if (onlyErrors && e.kind !== 'error' && (e.result === 'OK' || e.result === '')) return false
-      if (!q) return true
-      return [e.text, e.object, e.login, e.host, e.app, e.database].some(v => v && v.toLowerCase().includes(q))
-    })
-  }, [events, text, onlyErrors])
+  const filtered = useMemo(
+    () => filterTraceEvents(events, { queryText: queryFilter, onlyErrors }),
+    [events, queryFilter, onlyErrors],
+  )
 
   const selected = useMemo(() => events.find(e => e.seq === selectedSeq) || null, [events, selectedSeq])
 
@@ -381,7 +386,7 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
         </label>
 
         <button onClick={() => setShowFilters(v => !v)} className="btn-secondary text-xs py-1.5 px-3"
-                title="Filtros de la traza: usuario, host, PID del cliente y aplicación">
+                title="Filtros de la traza: usuario, host, PID, aplicación y consulta">
           <Filter className="w-3.5 h-3.5" />
           Filtros
           {activeFilters > 0 && <span className="px-1.5 rounded-full text-[10px] bg-sky-400/20 text-sky-300 font-mono font-bold">{activeFilters}</span>}
@@ -398,9 +403,27 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
         <div className="flex-1" />
 
         <div className="relative">
-          <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
-          <input className="input-field pl-7 py-1 text-xs w-56" placeholder="Filtrar texto, login, host…"
-                 value={text} onChange={e => setText(e.target.value)} />
+          <Search className={clsx('absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5', hasQueryFilter ? 'text-sky-300' : 'text-slate-500')} />
+          <input
+            className={clsx('input-field pl-7 pr-7 py-1 text-xs w-60 font-mono', hasQueryFilter && 'border-sky-500/60')}
+            placeholder="Filtrar por consulta…"
+            aria-label="Filtrar por consulta"
+            title="Filtro visual sobre las consultas capturadas (al borrar se muestran todas)"
+            value={queryFilter}
+            onChange={e => setQueryFilter(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Escape' && queryFilter) setQueryFilter('') }}
+          />
+          {queryFilter && (
+            <button
+              type="button"
+              onClick={() => setQueryFilter('')}
+              title="Borrar filtro de consulta"
+              aria-label="Borrar filtro de consulta"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-500 hover:text-white hover:bg-surface-600"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
         <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none">
           <input type="checkbox" checked={onlyErrors} onChange={e => setOnlyErrors(e.target.checked)} />
@@ -414,7 +437,12 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
                 title="Elimina del servidor las sesiones de traza abandonadas (spx_trace_*)">
           <Trash2 className="w-3.5 h-3.5" />
         </button>
-        <span className="text-[11px] text-slate-500 whitespace-nowrap">{filtered.length} / {events.length}</span>
+        <span
+          className={clsx('text-[11px] whitespace-nowrap', hasDisplayFilter && events.length > 0 ? 'text-sky-300 font-medium' : 'text-slate-500')}
+          title={`Mostrando ${filtered.length} de ${events.length} consultas capturadas`}
+        >
+          {filtered.length} / {events.length}
+        </span>
       </div>
 
       {showFilters && (
@@ -429,8 +457,8 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
             </span>
             <div className="flex-1" />
             {activeFilters > 0 && (
-              <button onClick={() => setFilters({ ...DEFAULT_FILTERS, loginMode: 'all' })}
-                      className="btn-secondary text-[11px] py-1 px-2" title="Quita todos los filtros, incluido el de usuario">
+              <button type="button" onClick={() => { setFilters({ ...DEFAULT_FILTERS, loginMode: 'all' }); setQueryFilter('') }}
+                      className="btn-secondary text-[11px] py-1 px-2" title="Quita todos los filtros, incluidos usuario y consulta">
                 <X className="w-3 h-3" /> Quitar filtros
               </button>
             )}
@@ -479,14 +507,34 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
               <FilterInput value={filters.app} onChange={v => setFilter({ app: v })} placeholder="cualquier aplicación" />
             </FilterCard>
 
-            <div className="md:col-span-2 flex items-start gap-2 rounded-xl border border-dashed border-surface-600 px-3 py-2.5 text-[11px] text-slate-500 leading-relaxed">
-              <Info className="w-3.5 h-3.5 flex-shrink-0 mt-0.5 text-slate-500" />
-              <span>
-                Los filtros se aplican en el servidor: solo se captura lo que coincide.
-                {running ? ' Si cambias alguno con la traza en marcha, pulsa «Aplicar filtros» para reiniciarla (lo ya capturado se conserva).' : ' Se recuerdan para esta base de datos.'}
-                {filters.loginMode === 'me' && ' Para ver también la actividad de otros usuarios elige «Todos».'}
-              </span>
-            </div>
+            <FilterCard
+              icon={FileCode2}
+              label="Consulta"
+              badge="Solo visual"
+              active={hasQueryFilter}
+              wide
+              hint="Filtra solo lo que se muestra en pantalla según el texto de la consulta. No descarta capturas; al borrar vuelven a mostrarse todas."
+            >
+              <FilterInput
+                value={queryFilter}
+                onChange={setQueryFilter}
+                ariaLabel="Filtro de consulta"
+                placeholder="cualquier texto de la consulta (tabla, SP, SELECT…)"
+              />
+              <p className="text-[11px] text-slate-500">
+                Oculta en pantalla las que no coinciden; al borrar se vuelven a mostrar todas las capturadas.
+              </p>
+            </FilterCard>
+          </div>
+
+          <div className="flex items-start gap-2 rounded-xl border border-dashed border-surface-600 px-3 py-2 text-[11px] text-slate-500 leading-relaxed">
+            <Info className="w-3.5 h-3.5 flex-shrink-0 mt-0.5 text-slate-500" />
+            <span>
+              Usuario, Host, PID y Aplicación se aplican en el servidor (solo se captura lo que coincide).
+              {running ? ' Si cambias alguno con la traza en marcha, pulsa «Aplicar filtros» para reiniciarla (lo ya capturado se conserva).' : ' Se recuerdan para esta base de datos.'}
+              {' '}Consulta solo filtra la vista actual al instante sin descartar ninguna consulta capturada.
+              {filters.loginMode === 'me' && ' Para ver también la actividad de otros usuarios elige «Todos».'}
+            </span>
           </div>
         </div>
       )}
@@ -524,13 +572,31 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
             {filtered.length === 0 ? (
               <tr>
                 <td colSpan={13} className="text-center py-12 text-slate-500">
-                  {running
+                  {events.length > 0 && hasDisplayFilter ? (
+                    <div className="flex flex-col items-center gap-2">
+                      <span>
+                        Ninguna de las {events.length} consultas capturadas coincide con el filtro actual.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => { setQueryFilter(''); setOnlyErrors(false) }}
+                        className="btn-secondary text-[11px] py-1 px-2.5"
+                      >
+                        {hasQueryFilter && onlyErrors
+                          ? 'Limpiar filtros de vista'
+                          : hasQueryFilter
+                            ? 'Borrar filtro de consulta'
+                            : 'Mostrar todas'}
+                      </button>
+                    </div>
+                  ) : running
                     ? 'Esperando actividad en la base de datos…'
                     : 'Pulsa "Iniciar traza" para capturar las consultas que se ejecutan en esta base de datos.'}
                 </td>
               </tr>
             ) : filtered.map(e => {
               const failed = e.kind === 'error' || (e.result && e.result !== 'OK')
+              const queryDisplay = formatTraceQueryDisplay(e)
               return (
                 <tr key={e.seq} onClick={() => setSelectedSeq(e.seq)}
                     className={clsx('cursor-pointer border-t border-surface-700/40 hover:bg-surface-700/30',
@@ -549,8 +615,8 @@ export default function TracePanel({ workspaceId, connInfo, active, onOpenInQuer
                   <td className="px-2.5 py-1 whitespace-nowrap max-w-[120px] truncate text-slate-400" title={e.host}>{e.host}</td>
                   <td className="px-2.5 py-1 font-mono text-right text-slate-500">{e.hostPid || ''}</td>
                   <td className="px-2.5 py-1 whitespace-nowrap max-w-[140px] truncate text-slate-400" title={e.app}>{e.app}</td>
-                  <td className="px-2.5 py-1 font-mono max-w-[480px] truncate" title={oneLine(e.text)}>
-                    {e.kind === 'error' ? `#${e.errorNumber} ${e.object} — ` : e.object ? `${e.object} · ` : ''}{oneLine(e.text)}
+                  <td className="px-2.5 py-1 font-mono max-w-[480px] truncate" title={queryDisplay}>
+                    {queryDisplay}
                   </td>
                 </tr>
               )
